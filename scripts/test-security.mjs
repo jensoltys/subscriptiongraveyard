@@ -103,13 +103,6 @@ for (const f of srcFiles) {
     flag('HIGH', f, 0, 'signup ignores unverified rows', 'An unverified existing row must get the new password_hash, a token_version bump, and a fresh code.');
   }
 
-  // hub-sso marking a pre-registered row verified must also replace its
-  // password_hash (the squatter never proved ownership) and bump token_version.
-  const ssoMatch = content.match(/async\s+function\s+hubSso\s*\([^)]*\)\s*\{([\s\S]{0,3500})/);
-  if (ssoMatch && /email_verified=1/.test(ssoMatch[1]) && !/password_hash=\?/.test(ssoMatch[1])) {
-    flag('HIGH', f, 0, 'hub-sso verifies a row without evicting the squatter', 'Set password_hash to a sentinel and bump token_version when verifying an existing row.');
-  }
-
   // verifyJWT must require a numeric exp; `undefined < n` is false, so a
   // token with no exp would never expire.
   if (/payload\.exp\s*<\s*Date\.now\(\)/.test(content) && !/typeof payload\.exp !== 'number'/.test(content)) {

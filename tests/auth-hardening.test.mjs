@@ -66,7 +66,7 @@ test('verify-code: unknown email and already-verified email get the same 400', a
 
 test('a JSON null / array / oversized body is a 4xx, never a 500', async () => {
   const env = { JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
-  for (const path of ['/api/auth/verify-code', '/api/auth/resend-verification', '/api/auth/reset-request', '/api/auth/hub-sso']) {
+  for (const path of ['/api/auth/verify-code', '/api/auth/resend-verification', '/api/auth/reset-request']) {
     for (const body of ['null', '[]', '7', '{bad']) {
       const r = await call(post(path, body), env);
       assert.ok(r.status < 500, `${path} ${body} -> ${r.status}`);
@@ -139,34 +139,23 @@ test('daily cron purges expired rate limits and week-old tokens', async () => {
   assert.match(sqls, /DELETE FROM email_verification_tokens WHERE expires_at < \?/);
 });
 
-test('account delete: App Hub accounts with no password can delete with the hub token + DELETE', async () => {
+test('account delete: a wrong or missing password is refused and nothing is deleted', async () => {
   const deleted = [];
   const env = {
-    JWT_SECRET: 'test-secret-test-secret-test-secret-1234', HUB_JWT_SECRET: 'hub-secret-hub-secret-hub-secret-12',
+    JWT_SECRET: 'test-secret-test-secret-test-secret-1234',
     DB: fakeDB((sql, args) => {
       if (/SELECT token_version FROM users/.test(sql)) return { token_version: 0 };
-      if (/SELECT email, password_hash FROM users/.test(sql)) return { email: 'Hub@Example.com', password_hash: 'sentinel:never-matches' };
+      if (/SELECT email, password_hash FROM users/.test(sql)) return { email: 'Owner@Example.com', password_hash: 'sentinel:never-matches' };
       if (/^DELETE FROM (users|subscriptions|death_row|renewal_watchlist) /.test(sql)) deleted.push(sql);
       return undefined;
     }),
   };
   const session = await hs256({ sub: 'u1', tv: 0, exp: Math.floor(Date.now() / 1000) + 3600 }, env.JWT_SECRET);
-  const now = Math.floor(Date.now() / 1000);
-  const hubFor = (email) => hs256({ v: 1, email, pro_until: null, iss: 'app-hub', iat: now, exp: now + 3600 }, env.HUB_JWT_SECRET);
   const del = (body) => call(post('/api/auth/account', body, { method: 'DELETE', Cookie: `sg_session=${session}` }), env);
 
-  let r = await del({ hub_pro_jwt: await hubFor('hub@example.com') });
-  assert.equal(r.status, 400, 'missing DELETE confirm');
-  r = await del({ hub_pro_jwt: await hubFor('someone-else@example.com'), confirm: 'DELETE' });
-  assert.equal(r.status, 401, 'hub token for another email');
-  r = await del({ hub_pro_jwt: 'not.a.jwt', confirm: 'DELETE' });
-  assert.equal(r.status, 401, 'forged hub token');
+  let r = await del({ confirm: 'DELETE' });
+  assert.equal(r.status, 400, 'no password');
   r = await del({ current_password: 'wrong-password-1' });
-  assert.equal(r.status, 401, 'password path still checks the password');
+  assert.equal(r.status, 401, 'wrong password');
   assert.equal(deleted.length, 0);
-
-  r = await del({ hub_pro_jwt: await hubFor('hub@example.com'), confirm: 'DELETE' });
-  assert.equal(r.status, 200);
-  assert.ok(deleted.some(s => /DELETE FROM users WHERE id=\?/.test(s)));
-  assert.match(r.headers.get('Set-Cookie') || '', /sg_session=;|Max-Age=0/);
 });

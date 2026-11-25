@@ -4,8 +4,7 @@
 
 // The tab (or day) the user was on before they hit refresh. history.state
 // survives a reload of the same entry, but init() replaceState()s an
-// auth-landing entry over it before enterApp() ever runs — and the hub-handoff
-// replaceState above can too — so it has to be captured HERE, at module load,
+// auth-landing entry over it before enterApp() ever runs, so it has to be captured HERE, at module load,
 // before anything touches history. Without it, refreshing anywhere but the
 // default tab bounced the user back to the default.
 const BOOT_VIEW=(history.state||{}).view||null;
@@ -14,33 +13,9 @@ const BOOT_VIEW=(history.state||{}).view||null;
 const BOOT_AUTH=(history.state||{}).authView||null;
 const BOOT_GUEST=(history.state||{}).guestView||null;
 
-// Cross-app Pro handoff from app-hub
-let HUB_ARRIVAL=false;
-(function captureHubPro() {
-  const qs = new URLSearchParams(location.search);
-  const hubpro = qs.get('hubpro');
-  if (hubpro) {
-    // A fresh hubpro in the URL means the user just arrived via the hub and may
-    // be a different identity than whoever was last logged in here. Drop the
-    // local session so the bootstrap path will re-run hub-sso against the new
-    // JWT instead of silently keeping the previous user signed in. The session
-    // is an HttpOnly cookie now, so "drop" means: skip the /api/me check and
-    // let hub-sso replace the cookie. Any pre-cookie localStorage token goes too.
-    HUB_ARRIVAL = true;
-    try { localStorage.removeItem('sg_token'); } catch (e) {}
-    localStorage.setItem('hub_pro_jwt', hubpro);
-    qs.delete('hubpro');
-    const newQs = qs.toString();
-    history.replaceState({}, '', location.pathname + (newQs ? '?' + newQs : ''));
-  }
-})();
-
 // ===== BOOT GATE =====
 // #auth-screen is hidden in the markup, so the logged-out card cannot paint over
-// a session that is seconds from resolving. Arriving from the hub with ?hubpro=
-// used to show the Log In / Sign Up tabs, the email field and the password field
-// for about half a second while hub-sso ran, on the one journey whose whole
-// promise is that you never see a second sign-in.
+// a session that is seconds from resolving.
 // The call is made here, synchronously, before any network request.
 function showAuthScreen(){
   const boot=document.getElementById('boot-screen');
@@ -58,52 +33,8 @@ function hideBootScreen(){
 // the boot screen for one round trip.
 (function bootGate(){
   const msg=document.getElementById('boot-msg');
-  if(msg)msg.textContent=HUB_ARRIVAL?'Signing you in from the hub…':'Opening your graveyard…';
+  if(msg)msg.textContent='Opening your graveyard…';
 })();
-
-// ===== HUB PRO TOKEN REFRESH =====
-// The hub JWT in localStorage expires. Instead of silently demoting a Pro user
-// to free, refresh it on demand through our worker proxy (which relays to
-// app-hub). Called on init when the stored token is expired/near expiry, and
-// once per pro-rejected API response. Never polled.
-const PRO_PAUSED_MSG='pro paused? open your app hub and relaunch to refresh.';
-let proPaused=false; // true when a previously-Pro token could not be refreshed
-function decodeHubJwt(tok){
-  try{
-    const p=tok.split('.')[1].replace(/-/g,'+').replace(/_/g,'/');
-    return JSON.parse(atob(p+'='.repeat((4-p.length%4)%4)));
-  }catch(e){return null;}
-}
-function hubTokenExpiringSoon(tok){
-  const payload=decodeHubJwt(tok);
-  if(!payload||typeof payload.exp!=='number')return true;
-  return payload.exp<(Date.now()/1000)+60;
-}
-function hubTokenHasPro(tok){
-  const payload=decodeHubJwt(tok);
-  return !!(payload&&payload.pro_until);
-}
-let _hubRefreshPromise=null;
-// Resolves true (fresh token stored), false (hub says invalid — token removed,
-// user is free), or null (hub unreachable / rate-limited — keep current state).
-function refreshHubPro(){
-  if(_hubRefreshPromise)return _hubRefreshPromise;
-  const stored=localStorage.getItem('hub_pro_jwt');
-  if(!stored)return Promise.resolve(false);
-  _hubRefreshPromise=(async()=>{
-    try{
-      const r=await fetch('/api/pro-refresh',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:stored})});
-      const data=await r.json().catch(()=>null);
-      if(data&&data.valid===true&&typeof data.token==='string'){localStorage.setItem('hub_pro_jwt',data.token);proPaused=false;return true;}
-      if(data&&data.valid===false){localStorage.removeItem('hub_pro_jwt');return false;}
-      return null;
-    }catch(e){return null;}
-  })();
-  const p=_hubRefreshPromise;
-  p.finally(()=>{_hubRefreshPromise=null;});
-  return p;
-}
-function showProPaused(){proPaused=true;showToast(PRO_PAUSED_MSG);}
 
 // ===== OVERLAY HISTORY =====
 // Fleet back-button rule: opening an overlay is a move-in, so it gets its own
@@ -137,27 +68,22 @@ function popOverlayState() {
 // ===== UNIFIED PRO-REQUIRED MODAL =====
 // Triggered by any 402 from API or by
 // client-side pre-gates that want to show the upgrade prompt directly.
-const PRO_FROM = 'graveyard';
 const PRO_FEATURE_COPY = {
   'unlimited-burials': { title: 'Unlimited burials', desc: 'Free includes 5 canceled subscriptions. Pro removes the cap.' },
   'unlimited-death-row': { title: 'Unlimited Last Rites', desc: 'Free includes 5 Last Rites items. Pro removes the cap.' },
   'renewal-watchlist': { title: 'Renewal warnings', desc: 'Get email warnings before subscriptions auto-renew so you can cancel in time.' },
 };
 function showProRequired(feature) {
-  let copy = PRO_FEATURE_COPY[feature] || { title: 'Pro feature', desc: 'This is part of Pro.' };
-  // Previously-Pro user whose hub token could not refresh: the keeper explains.
-  if (proPaused) copy = { title: copy.title, desc: PRO_PAUSED_MSG };
-  // This copy has no Pro hub: Pro only exists on the hosted version, so say that plainly.
-  if (!proAvailable) copy = { title: copy.title, desc: "Pro isn't available on this copy of Subscription Graveyard. It's part of the hosted version at subscriptiongraveyard.app. A graveyard there starts fresh, nothing moves over from here." };
-  const url = !proAvailable ? 'https://subscriptiongraveyard.app' : !proUpgradeUrl ? '#' : proUpgradeUrl + (feature ? (proUpgradeUrl.includes('?') ? '&' : '?') + 'feature=' + encodeURIComponent(feature) : '');
+  // Pro only exists on the hosted version, so say that plainly.
+  const copy = { title: (PRO_FEATURE_COPY[feature] || { title: 'Pro feature' }).title, desc: "Pro isn't available on this copy of Subscription Graveyard. It's part of the hosted version at subscriptiongraveyard.app. A graveyard there starts fresh, nothing moves over from here." };
+  const url = 'https://subscriptiongraveyard.app';
   const modal = document.getElementById('pro-required-modal');
   if (!modal) return;
   modal.querySelector('#pro-required-title').textContent = copy.title;
   modal.querySelector('#pro-required-desc').textContent = copy.desc;
   const cta = modal.querySelector('#pro-required-cta');
   cta.href = url;
-  cta.textContent = proAvailable ? 'Go Pro' : 'Open subscriptiongraveyard.app';
-  cta.hidden = proAvailable && !proUpgradeUrl;
+  cta.textContent = 'Open subscriptiongraveyard.app';
   pushOverlayState();
   modal.style.display = 'flex';
 }
@@ -277,15 +203,13 @@ function sessionEnded(){
   showAuthErr('Your session ended. Log in again.');
 }
 const NET_ERR="Can't reach the server. Check your connection and try again.";
-async function api(path,method='GET',body=null,_proRetried=false){
+async function api(path,method='GET',body=null){
   const opts={method,headers:{},credentials:'same-origin'};
   // Lets the server schedule renewal warnings against the user's real
   // calendar day instead of UTC. Deliberately a header on the normal API
   // call rather than a signup field: it needs no onboarding modal, it
   // backfills existing accounts, and it never touches the auth path.
   try{const tz=Intl.DateTimeFormat().resolvedOptions().timeZone;if(tz)opts.headers['X-Timezone']=tz;}catch(e){}
-  const hubPro=localStorage.getItem('hub_pro_jwt');
-  if(hubPro)opts.headers['X-Hub-Pro']=hubPro;
   if(body){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
   let r;
   try{r=await fetch(`/api${path}`,opts);}
@@ -305,18 +229,6 @@ async function api(path,method='GET',body=null,_proRetried=false){
     throw err;
   }
   if(r.status===402){
-    // Pro rejected but we hold a hub token: one refresh + one retry, then stop.
-    if(hubPro&&!_proRetried){
-      const hadPro=hubTokenHasPro(hubPro);
-      const refreshed=await refreshHubPro();
-      if(refreshed===true)return api(path,method,body,true);
-      // refreshed===false: the hub says this Pro is over, the token is gone and
-      // the user is free now, so they get the normal gate with its upgrade
-      // link. refreshed===null: the hub could not be reached, so the gate
-      // shows the "paused" copy instead of selling Pro to someone who may
-      // still have it.
-      if(hadPro&&refreshed===null)showProPaused();
-    }
     showProRequired(data?.feature);
     const err=new Error(data?.error||'Pro required');
     err.paymentRequired=true;
@@ -407,14 +319,10 @@ async function authSubmit(e){
   try{
     if(authMode==='signup'){
       const d=await api('/auth/signup','POST',{email,password});
-      if(d&&d.hub_pro_token)localStorage.setItem('hub_pro_jwt',d.hub_pro_token);
       if(d.user){currentUser=d.user;carryGuestOnEntry=true;showApp();}
       else{pendingVerifyPw=password;showVerify(d.email||email);if(d.email_sent===false)showAuthErr(MAIL_FAIL_MSG);else showAuthSuc('Check your inbox for a 6-digit code.');}
     }else{
       const d=await api('/auth/login','POST',{email,password});
-      // The login response may carry a hub Pro token (Pro follows the account,
-      // not the browser) — same localStorage slot as the ?hubpro= hand-off.
-      if(d&&d.hub_pro_token)localStorage.setItem('hub_pro_jwt',d.hub_pro_token);
       currentUser=d.user;carryGuestOnEntry=true;showApp();
     }
   }catch(err){
@@ -442,7 +350,6 @@ async function submitVerifyCode(){
   btn.disabled=true;hideAuthMsg();
   try{
     const d=await api('/auth/verify-code','POST',{email,code,password});
-    if(d&&d.hub_pro_token)localStorage.setItem('hub_pro_jwt',d.hub_pro_token);
     pendingVerifyPw=null;currentUser=d.user;carryGuestOnEntry=true;hideVerify();showApp();
   }catch(err){
     if(err.code==='already_verified'||err.message.includes('already verified')){
@@ -467,10 +374,6 @@ function logout(){currentUser=null;subs=[];deathRow=[];
   // it finish even if the user closes the tab right after.
   fetch('/api/auth/logout',{method:'POST',credentials:'same-origin',keepalive:true}).catch(()=>{});
   try{localStorage.removeItem('sg_token');}catch(e){}
-  // The hub Pro token is a credential too: init() exchanges it for a session
-  // through hub-sso, so leaving it behind meant "log out" silently logged the
-  // user straight back in on the next load.
-  localStorage.removeItem('hub_pro_jwt');proPaused=false;
   setFeedbackVisible(false);stopCritters();document.getElementById('app-outer').style.display='none';document.getElementById('auth-screen').style.display='flex';
   // Collapse history to a clean auth landing state. Without this, the tab
   // entries pushed during the session are still on top of the stack — a
@@ -522,14 +425,14 @@ function restoreGuestDraft(){
   if(c&&!c.value&&typeof d.cost==='string'&&/^\d{0,5}(\.\d{0,2})?$/.test(d.cost))c.value=d.cost;
 }
 // Armed only by an interactive sign-up, verify or log-in on this page, never by
-// a silent boot session or hub sign-in, so a sample left behind on a shared
+// a silent boot session, so a sample left behind on a shared
 // device can't slip into whoever happens to be signed in next.
 let carryGuestOnEntry=false;
 async function carryGuestSub(){
   const g=readGuestSub();
   if(!g)return;
   // Free holds 5. Skip the POST (and its upgrade pop-up) for a full free graveyard.
-  if(subs.length>=5&&!localStorage.getItem('hub_pro_jwt')){
+  if(subs.length>=5&&!isPro){
     clearGuestSub();
     showToast('Your free graveyard is full, so '+g.name+' stayed out');
     return;
@@ -637,7 +540,7 @@ function getResetToken(){
   return new URLSearchParams(location.search).get('reset');
 }
 function checkResetToken(){const t=getResetToken();if(t){window._resetToken=t;hideBootScreen();document.getElementById('auth-screen').style.display='none';document.getElementById('reset-screen').style.display='flex';window.history.replaceState({},'',window.location.pathname);}}
-async function confirmReset(){const pw=document.getElementById('reset-pw').value,el=document.getElementById('reset-err');if(!pw||pw.length<10||pw.length>200){el.textContent='Password must be 10-200 characters';el.style.display='block';return;}try{const d=await api('/auth/reset-confirm','POST',{token:window._resetToken,password:pw});if(d&&d.hub_pro_token)localStorage.setItem('hub_pro_jwt',d.hub_pro_token);currentUser=d.user;document.getElementById('reset-screen').style.display='none';
+async function confirmReset(){const pw=document.getElementById('reset-pw').value,el=document.getElementById('reset-err');if(!pw||pw.length<10||pw.length>200){el.textContent='Password must be 10-200 characters';el.style.display='block';return;}try{const d=await api('/auth/reset-confirm','POST',{token:window._resetToken,password:pw});currentUser=d.user;document.getElementById('reset-screen').style.display='none';
   // The token is used now. Take it out of the URL so a refresh lands on the
   // app instead of a reset form that can only say "invalid or expired".
   window._resetToken=null;history.replaceState({},'','/');
@@ -699,7 +602,7 @@ document.addEventListener('visibilitychange',()=>{
 });
 if(reduceMotionMq.addEventListener)reduceMotionMq.addEventListener('change',()=>{if(reduceMotionMq.matches)stopCritters();else if(currentUser)scheduleCritter();});
 
-// ===== FEEDBACK WIDGET (logged-in users only, mirrors App Hub) =====
+// ===== FEEDBACK WIDGET (logged-in users only) =====
 let feedbackLoaded=false;
 function loadFeedbackWidget(){
   if(feedbackLoaded){setFeedbackVisible(true);return;}
@@ -922,11 +825,9 @@ function populateCategoryDropdowns(){const h=CATEGORIES.map(c=>`<option value="$
 function showToast(msg){const t=document.createElement('div');t.className='toast';t.textContent=msg;document.body.appendChild(t);setTimeout(()=>t.remove(),2500);}
 function showPrivacy(){pushOverlayState();document.getElementById('privacy-modal').style.display='flex';}
 function hidePrivacy(fromHistory){if(!fromHistory&&popOverlayState())return;document.getElementById('privacy-modal').style.display='none';}
-function openDeleteModal(){pushOverlayState();setDeleteMode(false);document.getElementById('delete-modal').style.display='flex';}
-// Password accounts type their password. App Hub accounts that never set one
-// switch to "type DELETE" and the hub token on this device is checked instead.
-let deleteViaHub=false;
-function setDeleteMode(viaHub){deleteViaHub=!!viaHub;const pr=document.getElementById('delete-pw-row'),hr=document.getElementById('delete-hub-row');if(pr)pr.style.display=deleteViaHub?'none':'block';if(hr)hr.style.display=deleteViaHub?'block':'none';const err=document.getElementById('delete-err');if(err){err.textContent='';err.style.display='none';}const f=document.getElementById(deleteViaHub?'delete-confirm-text':'delete-pw');if(f)setTimeout(()=>f.focus(),0);}
+function openDeleteModal(){pushOverlayState();setDeleteMode();document.getElementById('delete-modal').style.display='flex';}
+// Deleting an account asks for the current password.
+function setDeleteMode(){const err=document.getElementById('delete-err');if(err){err.textContent='';err.style.display='none';}const f=document.getElementById('delete-pw');if(f)setTimeout(()=>f.focus(),0);}
 // Change password (Account settings). PUT /api/auth/password bumps the
 // token_version, which ends every other session, and sets a fresh session
 // cookie for this one so the person stays logged in here.
@@ -1222,45 +1123,23 @@ function celebrateFull(title,msg,category){
 }
 function closeCeleb(fromHistory){if(!fromHistory&&popOverlayState())return;document.getElementById('celeb-overlay').style.display='none';}
 function fireConfetti(){const canvas=document.getElementById('confetti-canvas'),ctx=canvas.getContext('2d');canvas.width=window.innerWidth;canvas.height=window.innerHeight;const particles=Array.from({length:80},()=>({x:canvas.width/2+(Math.random()-.5)*200,y:canvas.height/2,vx:(Math.random()-.5)*12,vy:Math.random()*-14-4,size:Math.random()*6+3,color:PARTICLE_COLORS[Math.floor(Math.random()*PARTICLE_COLORS.length)],rotation:Math.random()*360,rv:(Math.random()-.5)*8,life:1}));let frame=0;function animate(){ctx.clearRect(0,0,canvas.width,canvas.height);let alive=false;for(const p of particles){if(p.life<=0)continue;alive=true;p.x+=p.vx;p.y+=p.vy;p.vy+=.3;p.vx*=.99;p.rotation+=p.rv;p.life-=.008;ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.rotation*Math.PI/180);ctx.globalAlpha=p.life;ctx.fillStyle=p.color;ctx.fillRect(-p.size/2,-p.size/2,p.size,p.size*.6);ctx.restore();}if(alive&&frame<200){frame++;requestAnimationFrame(animate);}else ctx.clearRect(0,0,canvas.width,canvas.height);}requestAnimationFrame(animate);}
-function closeDeleteModal(fromHistory){const pw=document.getElementById('delete-pw');if(pw)pw.value='';const ct=document.getElementById('delete-confirm-text');if(ct)ct.value='';const err=document.getElementById('delete-err');if(err){err.textContent='';err.style.display='none';}if(!fromHistory&&popOverlayState())return;const m=document.getElementById('delete-modal');if(m)m.style.display='none';}
-async function confirmDeleteAccount(){const err=document.getElementById('delete-err');let body;if(deleteViaHub){const typed=document.getElementById('delete-confirm-text').value.trim();if(typed!=='DELETE'){err.textContent='Type DELETE to confirm.';err.style.display='block';return;}{const cur=localStorage.getItem('hub_pro_jwt');if(cur&&hubTokenExpiringSoon(cur))await refreshHubPro();}const hubJwt=localStorage.getItem('hub_pro_jwt');if(!hubJwt){err.textContent="There's no App Hub sign-in on this device. Open the App Hub, launch Subscription Graveyard from there, then try again. Or use Forgot password on the sign-in screen to set a password.";err.style.display='block';return;}body={hub_pro_jwt:hubJwt,confirm:'DELETE'};}else{const pw=document.getElementById('delete-pw').value;if(!pw||pw.length<10){err.textContent='Enter your current password (min 10 chars)';err.style.display='block';return;}body={current_password:pw};}try{await api('/auth/account','DELETE',body);closeDeleteModal(true);localStorage.clear();showToast('Account deleted');setTimeout(()=>location.reload(),1000);}catch(e){err.textContent=e.message;err.style.display='block';}}
+function closeDeleteModal(fromHistory){const pw=document.getElementById('delete-pw');if(pw)pw.value='';const err=document.getElementById('delete-err');if(err){err.textContent='';err.style.display='none';}if(!fromHistory&&popOverlayState())return;const m=document.getElementById('delete-modal');if(m)m.style.display='none';}
+async function confirmDeleteAccount(){const err=document.getElementById('delete-err');const pw=document.getElementById('delete-pw').value;if(!pw||pw.length<10){err.textContent='Enter your current password (min 10 chars)';err.style.display='block';return;}const body={current_password:pw};try{await api('/auth/account','DELETE',body);closeDeleteModal(true);localStorage.clear();showToast('Account deleted');setTimeout(()=>location.reload(),1000);}catch(e){err.textContent=e.message;err.style.display='block';}}
 async function exportMyData(){try{setSyncStatus('syncing');const data=await api('/account/export');setSyncStatus('synced');const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='subscription-graveyard-export-'+new Date().toISOString().slice(0,10)+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),0);showToast('Data exported');}catch(e){if(e.sessionEnded)return;setSyncStatus('error');showToast(e.message);}}
 
 // ===== PRO STATUS =====
 let isPro=false;
-// Starts false so nothing sells Pro before /api/pro-status answers. It turns true
-// only when this copy has a Pro hub connected (pro_available:true).
-let proAvailable=false;
-// From the server's UPGRADE_URL and PRO_PRICE_TEXT settings (only sent when a hub is connected).
-// No upgrade URL = Go Pro is hidden. No price text = no price line.
-let proUpgradeUrl='';
-let proPriceText='';
-function applyProAvail(){
-  document.querySelectorAll('[data-pro-on]').forEach(el=>{el.hidden=!proAvailable;});
-  document.querySelectorAll('[data-pro-off]').forEach(el=>{el.hidden=proAvailable;});
-  const b=document.getElementById('unlock-pro-btn');
-  if(b){b.href=proAvailable?(proUpgradeUrl||'#'):'https://subscriptiongraveyard.app';if(proAvailable&&!proUpgradeUrl)b.style.display='none';}
-  const price=document.getElementById('pro-required-price');
-  if(price){price.textContent=proPriceText;price.hidden=!(proAvailable&&proPriceText);}
-  const cta=document.getElementById('pro-required-cta');
-  if(cta)cta.hidden=proAvailable&&!proUpgradeUrl;
-}
-// With no Pro hub, Go Pro opens the popup that explains Pro lives on the hosted version.
-document.addEventListener('click',e=>{const b=e.target.closest&&e.target.closest('#unlock-pro-btn');if(b&&!proAvailable){e.preventDefault();showProRequired();}});
+// Go Pro opens the note that Pro lives on the hosted version.
+document.addEventListener('click',e=>{const b=e.target.closest&&e.target.closest('#unlock-pro-btn');if(b&&!isPro){e.preventDefault();showProRequired();}});
 async function hydrateProStatus(){
   try{
     const data=await api('/pro-status');
     const proRegion=document.getElementById('pro-badge-region');
     const unlockBtn=document.getElementById('unlock-pro-btn');
     isPro=!!data.is_pro;
-    proAvailable=data.pro_available===true;
-    proUpgradeUrl=(proAvailable&&typeof data.upgrade_url==='string'&&/^https?:\/\//i.test(data.upgrade_url))?data.upgrade_url:'';
-    proPriceText=(proAvailable&&typeof data.pro_price_text==='string')?data.pro_price_text:'';
-    applyProAvail();
     // Feedback button only when FEEDBACK_WEBHOOK_URL is set on the server.
     if(data.feedback_available===true)loadFeedbackWidget();
     if(isPro){
-      proPaused=false;
       if(proRegion)proRegion.classList.add('show');
       if(unlockBtn)unlockBtn.style.display='none';
       if(data.pro_until){
@@ -1272,7 +1151,7 @@ async function hydrateProStatus(){
       loadWatchlist();
     }else{
       if(proRegion)proRegion.classList.remove('show');
-      if(unlockBtn)unlockBtn.style.display=(proAvailable&&!proUpgradeUrl)?'none':'inline-block';
+      if(unlockBtn)unlockBtn.style.display='inline-block';
     }
   }catch(e){console.error('Pro hydrate failed:',e);}
 }
@@ -1434,10 +1313,6 @@ function wireStaticHandlers(){
   if(deleteCancelBtn)deleteCancelBtn.addEventListener('click',()=>closeDeleteModal());
   const deleteConfirmBtn=document.getElementById('delete-confirm-btn');
   if(deleteConfirmBtn)deleteConfirmBtn.addEventListener('click',confirmDeleteAccount);
-  const deleteUseHubBtn=document.getElementById('delete-use-hub-btn');
-  if(deleteUseHubBtn)deleteUseHubBtn.addEventListener('click',()=>setDeleteMode(true));
-  const deleteUsePwBtn=document.getElementById('delete-use-pw-btn');
-  if(deleteUsePwBtn)deleteUsePwBtn.addEventListener('click',()=>setDeleteMode(false));
   // Change-password modal
   const pwForm=document.getElementById('password-form');
   if(pwForm)pwForm.addEventListener('submit',savePassword);
@@ -1637,35 +1512,14 @@ function wireDelegatedHandlers(){
   wireTabScrollHint();
   checkResetToken();
   try{
-  // Refresh a stale hub Pro token before anything uses it (hub-sso, pro-status).
-  // valid:true → fresh token stored; valid:false → removed (free); network
-  // error → keep whatever we have and behave as before.
-  const storedHub=localStorage.getItem('hub_pro_jwt');
-  if(storedHub&&hubTokenExpiringSoon(storedHub)){
-    const hadPro=hubTokenHasPro(storedHub);
-    const refreshed=await refreshHubPro();
-    // Only an unreachable hub is "paused". valid:false means the Pro ended.
-    if(refreshed===null&&hadPro)showProPaused();
-  }
-  // Who is signed in? One GET /api/me (the cookie is HttpOnly). A fresh
-  // ?hubpro= arrival skips it: hub-sso below decides who this is.
+  // Who is signed in? One GET /api/me (the cookie is HttpOnly).
   let bootErr=null;
-  if(!HUB_ARRIVAL&&!window._resetToken){
+  if(!window._resetToken){
     // Pre-cookie builds kept the login token in localStorage. It's dead
     // now (the server only reads the cookie), so just wipe any leftover.
     try{localStorage.removeItem('sg_token');}catch(e){}
     try{currentUser=await api('/me');}
     catch(err){if(!err.sessionEnded)bootErr=err.message;}
-  }
-  // Hub SSO: if we landed here with a hub Pro JWT and no session, exchange it.
-  if(!currentUser&&!bootErr){
-    const hubPro=localStorage.getItem('hub_pro_jwt');
-    if(hubPro){
-      try{
-        const d=await api('/auth/hub-sso','POST',{hub_pro_jwt:hubPro});
-        currentUser=d.user;
-      }catch(err){console.error('hub-sso:',err.message);}
-    }
   }
   // A /reset/<token> link owns the page: checkResetToken() already hid the
   // auth screen, and re-showing it here stacked a second main landmark under
@@ -1686,7 +1540,7 @@ function wireDelegatedHandlers(){
 // Expose FEEDBACK app name (was previously a separate inline <script>)
 window.FEEDBACK_APP='Subscription Graveyard';
 
-// ── Show/hide password toggle (uniform across the hub + all 5 apps) ─────────
+// ── Show/hide password toggle ─────────
 (function initPwEyes(){
   var EYE='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
   var EYEOFF='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';

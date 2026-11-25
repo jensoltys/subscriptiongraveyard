@@ -4,7 +4,6 @@
 // Cloudflare Worker + D1 database
 // Auth: PBKDF2 password hashing + HS256 JWT (30-day sessions)
 
-import { verifyHubPro } from './lib/verify-hub-pro.js';
 import { reportServerError, alertPayloadFor, stripAlertHeader, markNoAlert } from './lib/alert.js';
 import { WATCHLIST_MAX_PER_USER, PER_USER_PER_RUN, DAILY_SEND_MAX, planFairSends, claimDailySends } from './lib/send-budget.js';
 import { emailLayout, emailPara, emailSmall, emailCode, emailButton, emailBigStat, emailLabel, FONT_BODY } from './lib/email-look.js';
@@ -20,35 +19,10 @@ const RESET_MAIL_DAILY = 150;    // password reset links per UTC day
 const MAIL_PER_ADDRESS = 3;      // per address per window, for each kind
 const MAIL_PER_ADDRESS_WINDOW = 900; // 15 minutes
 
-// Free plan caps. A copy with no PRO_LOOKUP_URL / HUB_JWT_SECRET puts everyone on
-// the free plan, so change these numbers if you want bigger caps on your own copy.
+// Free plan caps. Everyone on a copy is on the free plan, so change these numbers
+// if you want bigger caps on your own copy.
 const FREE_BURIALS = 5;
 const FREE_LAST_RITES = 5;
-
-// Where Go Pro sends people when this copy has its own Pro hub (HUB_JWT_SECRET set):
-// UPGRADE_URL in wrangler.toml. Blank, or no hub, = no upgrade link anywhere.
-let UPGRADE_BASE = '';
-function upgradeUrl(feature) {
-  if (!UPGRADE_BASE) return undefined;
-  return UPGRADE_BASE + (UPGRADE_BASE.includes('?') ? '&' : '?') + 'feature=' + encodeURIComponent(feature);
-}
-
-// The hub secrets sign logins and Pro, so a short one is as bad as none. Any of
-// these set to fewer than 32 characters is treated as not set, and logged once.
-const HUB_SECRET_NAMES = ['HUB_JWT_SECRET', 'HUB_LOOKUP_SECRET', 'RECAP_SERVICE_SECRET'];
-const MIN_SECRET_LENGTH = 32;
-let warnedShortSecret = false;
-function usableEnv(env) {
-  const short = HUB_SECRET_NAMES.filter(n => env[n] && String(env[n]).length < MIN_SECRET_LENGTH);
-  if (!short.length) return env;
-  if (!warnedShortSecret) {
-    warnedShortSecret = true;
-    console.error(`Ignoring ${short.join(', ')}: set to fewer than ${MIN_SECRET_LENGTH} characters, so treated as not set. Make one with: openssl rand -hex 32`);
-  }
-  const out = Object.create(env);
-  for (const n of short) Object.defineProperty(out, n, { value: '', enumerable: true });
-  return out;
-}
 
 // Link previews and search engines need full addresses. The pages ship with
 // site-relative ones, so this fills in the site's own address (APP_URL) and adds
@@ -70,8 +44,6 @@ function absoluteMeta(html, base) {
 let APP_BASE = '';
 function setAppBase(env) {
   APP_BASE = String(env.APP_URL || '').replace(/\/+$/, '');
-  const up = String(env.UPGRADE_URL || '').trim();
-  UPGRADE_BASE = env.HUB_JWT_SECRET && /^https?:\/\//i.test(up) ? up : '';
 }
 
 // Email theme ("Blood Moon" + the Keeper). Layout: lib/email-look.js.
@@ -80,17 +52,11 @@ const EMAIL_THEME = {
   bg: '#141113', card: '#1F191B', line: '#3A2F33', pri: '#FF6B57', pri2: '#E5533F', on: '#2A0905', a2: '#6EDBA8', text: '#E9DFC9', muted: '#B4A7A6',
 };
 
-// Pro entitlement check: free-user SSO tokens carry pro_until=null. A verified
-// hubPro payload alone is NOT proof of Pro — must also have a future pro_until.
-function hasProAccess(hubPro) {
-  return !!(hubPro?.email && hubPro?.pro_until && new Date(hubPro.pro_until) > new Date());
-}
-// A hub Pro token names its buyer. It counts only for the account it was bought
-// for; presented by any other account it is treated as absent.
-async function bindHubPro(hubPro, uid, env) {
-  if (!hubPro?.email) return hubPro;
-  const me = await env.DB.prepare('SELECT email FROM users WHERE id=?').bind(uid).first();
-  return me && String(me.email).toLowerCase() === String(hubPro.email).toLowerCase() ? hubPro : null;
+// Pro on a copy. Pro is part of the hosted version.
+// A copy has no billing, so nobody has Pro here: the free plan caps apply to
+// everyone and the Pro-only routes answer 402. This is the one place that decides.
+function hasProAccess() {
+  return false;
 }
 
 // A request is trusted only when its Origin is this site's own address, so a
@@ -100,7 +66,7 @@ function getCorsHeaders(request) {
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Hub-Pro',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
   };
@@ -122,9 +88,8 @@ function checkOrigin(request, cors) {
 
 // State-changing routes that skip the Origin check, each with its reason.
 // A route belongs here only if no browser ever calls it with our cookie.
-// Subscription Graveyard has none: its only secret-header route
-// (/api/service/recap) is a GET, the cron runs as scheduled() not fetch(),
-// and there is no Stripe webhook in this app.
+// Subscription Graveyard has none: the cron runs as scheduled() not fetch(),
+// and there is no payment webhook in this app.
 const CSRF_EXEMPT = new Set([]);
 
 // ── Session cookie ──────────────────────────────────────────────────────────
@@ -168,7 +133,7 @@ async function sha256Hex(s) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// Email validator — single source of truth for signup, login, reset-request, hub-sso.
+// Email validator: single source of truth for signup, login and reset-request.
 function isValidEmail(s) {
   return typeof s === 'string' && s.length > 3 && s.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 }
@@ -197,7 +162,6 @@ export default {
   // real visitor hitting a server error is a same-minute email, not a
   // someday discovery in the logs.
   async fetch(request, env, ctx) {
-    env = usableEnv(env);
     setAppBase(env);
     // A THROW out of handle() has to become a Response before the 5xx branch
     // below can see it. Without this catch the exception escaped the worker,
@@ -239,14 +203,6 @@ export default {
 
     const url = new URL(request.url);
     const p = url.pathname;
-
-    // Pro entitlement: if X-Hub-Pro header present, verify it.
-    // Result is { email, pro_until } payload or null. Used by route handlers.
-    const hubProToken = request.headers.get('X-Hub-Pro');
-    let hubPro = null;
-    if (hubProToken && env.HUB_JWT_SECRET) {
-      hubPro = await verifyHubPro(hubProToken, env.HUB_JWT_SECRET);
-    }
 
     if (!p.startsWith('/api/')) {
       // /reset/<token> is a virtual route: there is no asset at that path, so
@@ -312,7 +268,6 @@ export default {
       if (p === '/api/auth/logout'        && request.method === 'POST') return logout(cors);
       if (p === '/api/auth/signup'        && request.method === 'POST') return signup(request, env, cors);
       if (p === '/api/auth/login'         && request.method === 'POST') return login(request, env, cors);
-      if (p === '/api/auth/hub-sso'       && request.method === 'POST') return hubSso(request, env, cors);
       if (p === '/api/auth/reset-request' && request.method === 'POST') return resetRequest(request, env, cors, ctx);
       if (p === '/api/auth/resend-verification' && request.method === 'POST') return resendVerification(request, env, cors);
       if (p === '/api/auth/reset-confirm' && request.method === 'POST') return resetConfirm(request, env, cors);
@@ -327,35 +282,17 @@ export default {
         return feedback(request, env, cors);
       }
 
-      // ── Pro token refresh proxy (no auth — the hub token IS the credential) ─
-      if (p === '/api/pro-refresh' && request.method === 'POST') return proRefresh(request, env, cors);
-
-      // ── Recap stats for the hub cron (secret-gated, never public) ─
-      if (p === '/api/service/recap' && request.method === 'GET') return serviceRecap(url, request, env, cors);
-
-      // ── Public Pro status (reads X-Hub-Pro header, no auth required) ─
+      // ── What this server offers (no login needed) ─
       if (p === '/api/pro-status' && request.method === 'GET') {
-        // With a session presented, the token only counts for that account.
-        if (hubPro && hasSession(request)) {
-          try { hubPro = await bindHubPro(hubPro, await requireAuth(request, env, cors), env); } catch { hubPro = null; }
-        }
         return res({
-          is_pro: hasProAccess(hubPro),
-          // False on a copy with no Pro hub: the page then points Go Pro at the hosted version.
-          pro_available: !!env.HUB_JWT_SECRET,
-          // With a hub: where Go Pro goes (UPGRADE_URL, null = hide Go Pro) and an optional price line.
-          upgrade_url: UPGRADE_BASE || null,
-          pro_price_text: (env.HUB_JWT_SECRET && String(env.PRO_PRICE_TEXT || '').trim()) || null,
+          is_pro: hasProAccess(),
           // False when FEEDBACK_WEBHOOK_URL is blank: the page then hides the Feedback button.
           feedback_available: !!env.FEEDBACK_WEBHOOK_URL,
-          email: hubPro?.email || null,
-          pro_until: hubPro?.pro_until || null,
         }, 200, cors);
       }
 
       // ── Authenticated routes ────────────────────────────
       const uid = await requireAuth(request, env, cors);
-      hubPro = await bindHubPro(hubPro, uid, env);
 
       // Per-user write rate limit: 120 writes per minute per user
       if (['POST','PUT','DELETE','PATCH'].includes(request.method)) {
@@ -368,7 +305,7 @@ export default {
 
       // Subscriptions (graveyard)
       if (p === '/api/subscriptions' && request.method === 'GET')  return getSubs(uid, env, cors);
-      if (p === '/api/subscriptions' && request.method === 'POST') return addSub(uid, request, env, hubPro, cors);
+      if (p === '/api/subscriptions' && request.method === 'POST') return addSub(uid, request, env, cors);
 
       const subMatch = p.match(/^\/api\/subscriptions\/([^/]+)$/);
       if (subMatch && request.method === 'PUT')    return updateSub(uid, subMatch[1], request, env, cors);
@@ -376,19 +313,19 @@ export default {
 
       // Death Row
       if (p === '/api/death-row' && request.method === 'GET')  return getDeathRow(uid, env, cors);
-      if (p === '/api/death-row' && request.method === 'POST') return addDeathRow(uid, request, env, hubPro, cors);
+      if (p === '/api/death-row' && request.method === 'POST') return addDeathRow(uid, request, env, cors);
 
       const drMatch = p.match(/^\/api\/death-row\/([^/]+)$/);
       if (drMatch && request.method === 'DELETE') return deleteDeathRow(uid, drMatch[1], env, cors);
 
       const execMatch = p.match(/^\/api\/death-row\/([^/]+)\/execute$/);
-      if (execMatch && request.method === 'POST') return executeDeathRow(uid, execMatch[1], request, env, hubPro, cors);
+      if (execMatch && request.method === 'POST') return executeDeathRow(uid, execMatch[1], request, env, cors);
 
       // Renewal Watchlist (Pro-only)
-      if (p === '/api/watchlist' && request.method === 'GET')    return getWatchlist(uid, env, hubPro, cors);
-      if (p === '/api/watchlist' && request.method === 'POST')   return addWatchlist(uid, request, env, hubPro, cors);
-      if (p === '/api/watchlist' && request.method === 'PUT')    return updateWatchlist(uid, request, env, hubPro, cors);
-      if (p === '/api/watchlist' && request.method === 'DELETE') return deleteWatchlist(uid, request, env, hubPro, cors);
+      if (p === '/api/watchlist' && request.method === 'GET')    return getWatchlist(uid, env, cors);
+      if (p === '/api/watchlist' && request.method === 'POST')   return addWatchlist(uid, request, env, cors);
+      if (p === '/api/watchlist' && request.method === 'PUT')    return updateWatchlist(uid, request, env, cors);
+      if (p === '/api/watchlist' && request.method === 'DELETE') return deleteWatchlist(uid, request, env, cors);
 
       // Profile & settings. /api/me is the boot check: the page can't read
       // the HttpOnly cookie, so one GET here decides "logged in?" (401 = no).
@@ -409,7 +346,6 @@ export default {
   // Scheduled: daily renewal warning emails (cron: "0 14 * * *")
   // Same daily run also purges expired rate-limit rows and dead tokens.
   async scheduled(event, env, ctx) {
-    env = usableEnv(env);
     setAppBase(env);
     ctx.waitUntil(Promise.allSettled([sendRenewalWarnings(env), purgeExpired(env)]).then((results) => {
       // allSettled never rejects, so a job that threw would vanish without this.
@@ -641,8 +577,7 @@ async function verifyCode(request, env, cors) {
   ]);
   if (!out?.[0]?.meta?.changes || !out?.[1]?.meta?.changes) return badCode();
   const token = await mintSession(user.id, user.token_version ?? 0, env);
-  const hubProToken = await hubProLookup(user.email, env);
-  return resWithSession({ ...(hubProToken ? { hub_pro_token: hubProToken } : {}), user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, token, cors);
+  return resWithSession({ user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, token, cors);
 }
 
 // GET /api/auth/verify-email: the old magic-link route. Links stopped going out
@@ -967,144 +902,7 @@ async function login(request, env, cors) {
   }
   const token = await mintSession(user.id, user.token_version, env);
   await secLog(env, request, 'login_ok', { uid: user.id });
-  const hubProToken = await hubProLookup(user.email, env);
-  return resWithSession({ ...(hubProToken ? { hub_pro_token: hubProToken } : {}), user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, token, cors);
-}
-
-// Pro follows the account, not the browser. At login (and any other
-// session-minting response), ask the hub whether this email has Pro and carry
-// a fresh hub token back — otherwise a new device/cleared storage stays free
-// until the user thinks to relaunch from the hub. Never blocks login: any
-// failure → null.
-async function hubProLookup(email, env) {
-  // Optional: PRO_LOOKUP_URL + HUB_LOOKUP_SECRET connect a Pro hub. Unset = free plan for everyone.
-  if (!env.PRO_LOOKUP_URL || !env.HUB_LOOKUP_SECRET) return null;
-  try {
-    const r = await fetch(env.PRO_LOOKUP_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': env.HUB_LOOKUP_SECRET },
-      body: JSON.stringify({ email, app: 'subscription-graveyard' }),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!r.ok) return null;
-    const j = await r.json().catch(() => null);
-    return j && j.pro === true && typeof j.token === 'string' ? j.token : null;
-  } catch (e) {
-    console.error('hubProLookup failed', e.message);
-    return null;
-  }
-}
-
-// Pro check for the renewal-warning cron. Three answers, so the cron can tell
-// a clear "not Pro" from a lookup that just failed:
-//   'pro'      the hub says this email has Pro now
-//   'not_pro'  the hub answered and said no
-//   'unknown'  no lookup secret, timeout, network error or a non-2xx answer
-async function hubProState(email, env) {
-  const secret = env.HUB_LOOKUP_SECRET;
-  if (!env.PRO_LOOKUP_URL || !secret) return 'unknown';
-  try {
-    const r = await fetch(env.PRO_LOOKUP_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': secret },
-      body: JSON.stringify({ email, app: 'subscription-graveyard' }),
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!r.ok) return 'unknown';
-    const j = await r.json().catch(() => null);
-    if (j && j.pro === true) return 'pro';
-    if (j && j.pro === false) return 'not_pro';
-    return 'unknown';
-  } catch (e) {
-    console.error('hubProState failed', e.message);
-    return 'unknown';
-  }
-}
-
-// One hub lookup per distinct account in the send plan, in plan order, at most
-// PRO_LOOKUPS_PER_RUN accounts and PRO_LOOKUP_CONCURRENCY at a time. Returns
-// Map(user_id -> state). Accounts past the cap get no entry.
-const PRO_LOOKUPS_PER_RUN = 300;
-const PRO_LOOKUP_CONCURRENCY = 10;
-async function proStateForUsers(env, plan) {
-  const out = new Map();
-  // No Pro hub connected at all: nobody can have Pro here, so nobody gets a warning.
-  if (!env.PRO_LOOKUP_URL && !env.HUB_JWT_SECRET) return out;
-  const users = [];
-  const seen = new Set();
-  for (const row of plan) {
-    if (seen.has(row.user_id)) continue;
-    seen.add(row.user_id);
-    users.push({ id: row.user_id, email: row.item.email });
-    if (users.length >= PRO_LOOKUPS_PER_RUN) break;
-  }
-  for (let i = 0; i < users.length; i += PRO_LOOKUP_CONCURRENCY) {
-    const batch = users.slice(i, i + PRO_LOOKUP_CONCURRENCY);
-    const states = await Promise.all(batch.map(u => hubProState(u.email, env)));
-    batch.forEach((u, k) => out.set(u.id, states[k]));
-  }
-  return out;
-}
-
-// Hub SSO: hub passes us a verified Pro JWT; we verify locally with HUB_JWT_SECRET,
-// find-or-create the user, and mint a Graveyard session JWT. Auto-created users get
-// a random sentinel password_hash (can never PBKDF2-match) — they enable password
-// login later via the forgot-password flow.
-// A password hash no password can ever match. Used for rows the hub owns:
-// SSO-created users, and pre-registered rows the hub just proved belong to
-// someone else. The real owner sets a password through the reset flow.
-function sentinelHash() {
-  const randSalt = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
-  const randHash = [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, '0')).join('');
-  return `pbkdf2:${randSalt}:${randHash}`;
-}
-
-async function hubSso(request, env, cors) {
-  const body = (await readJson(request)) || {};
-  const hubJwt = body.hub_pro_jwt;
-  if (!hubJwt || typeof hubJwt !== 'string' || hubJwt.length > 4096) {
-    return res({ error: 'Missing hub token' }, 400, cors);
-  }
-  if (!env.HUB_JWT_SECRET) return res({ error: 'Hub sign-in is off on this server.' }, 404, cors);
-  const payload = await verifyHubPro(hubJwt, env.HUB_JWT_SECRET);
-  if (!payload || !payload.email) {
-    return res({ error: 'Invalid or expired hub token' }, 401, cors);
-  }
-  const emailLower = String(payload.email).trim().toLowerCase();
-  if (!isValidEmail(emailLower)) {
-    return res({ error: 'Invalid email in hub token' }, 400, cors);
-  }
-  let user = await env.DB.prepare(
-    'SELECT id, email, newsletter_consent, token_version, email_verified FROM users WHERE email = ?'
-  ).bind(emailLower).first();
-
-  // Hub already verified — bump any unverified existing user to verified. That
-  // row's password was set by whoever signed up first, who never proved they
-  // own the address, so it is replaced with a sentinel and token_version is
-  // bumped to end any session they hold. Before this, a pre-registered row
-  // kept the squatter's password after the real owner arrived through SSO
-  // (pre-hijack account takeover).
-  if (user && !user.email_verified) {
-    await env.DB.prepare('UPDATE users SET email_verified=1, verified_at=COALESCE(verified_at, ?), password_hash=?, token_version=COALESCE(token_version,0)+1 WHERE id=?')
-      .bind(new Date().toISOString(), sentinelHash(), user.id).run();
-    user.token_version = (user.token_version ?? 0) + 1;
-  }
-
-  if (!user) {
-    const id = crypto.randomUUID();
-    const sentinel = sentinelHash();
-    const now = new Date().toISOString();
-    await env.DB.prepare(
-      'INSERT INTO users (id, email, password_hash, newsletter_consent, currency, created_at, email_verified, verified_at) VALUES (?, ?, ?, 0, ?, ?, 1, ?)'
-    ).bind(id, emailLower, sentinel, 'USD', now, now).run();
-    // Auto-created via hub SSO: no newsletter consent yet. Webhook is consent-gated, so we skip.
-    user = { id, email: emailLower, newsletter_consent: 0, token_version: 0 };
-  }
-
-  const token = await mintSession(user.id, user.token_version, env);
-  return resWithSession({
-    user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 },
-  }, token, cors);
+  return resWithSession({ user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, token, cors);
 }
 
 async function resetRequest(request, env, cors, ctx) {
@@ -1188,8 +986,7 @@ async function resetConfirm(request, env, cors) {
   const user = await env.DB.prepare('SELECT id,email,newsletter_consent,token_version FROM users WHERE id=?').bind(rt.user_id).first();
   await secLog(env, request, 'password_reset', { uid: rt.user_id });
   const jwt = await mintSession(user.id, user.token_version, env);
-  const hubProToken = await hubProLookup(user.email, env);
-  return resWithSession({ ...(hubProToken ? { hub_pro_token: hubProToken } : {}), user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, jwt, cors);
+  return resWithSession({ user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, jwt, cors);
 }
 
 // ── Profile routes ──────────────────────────────────────────────────────────
@@ -1267,32 +1064,18 @@ async function changePassword(uid, request, env, cors) {
 }
 
 // Account delete needs a fresh proof, so a stolen session alone can't wipe data.
-// Either proof is enough:
-//   - current_password, for any account that has one;
-//   - hub_pro_jwt plus confirm:"DELETE", for accounts made through the App Hub
-//     that never set a password (their hash is a random sentinel nobody can
-//     type). The hub token is checked here with HUB_JWT_SECRET and must name
-//     this account's email: the same proof hub-sso accepts to log in.
+// The proof is the account's current password.
 async function deleteAccount(uid, request, env, cors) {
   const body = await readJson(request);
   if (!body) return badBody(cors);
   const { current_password } = body;
   const user = await env.DB.prepare('SELECT email, password_hash FROM users WHERE id=?').bind(uid).first();
   if (!user) return res({ error: 'Not found' }, 404, cors);
-  if (body.hub_pro_jwt !== undefined) {
-    if (body.confirm !== 'DELETE') return res({ error: 'Type DELETE to confirm.' }, 400, cors);
-    const hub = typeof body.hub_pro_jwt === 'string' && body.hub_pro_jwt.length <= 4096 && env.HUB_JWT_SECRET
-      ? await verifyHubPro(body.hub_pro_jwt, env.HUB_JWT_SECRET) : null;
-    if (!hub || String(hub.email || '').toLowerCase() !== String(user.email).toLowerCase()) {
-      return res({ error: "We couldn't confirm your App Hub sign-in. Open the App Hub, launch Subscription Graveyard from there, then try again. Or use Forgot password to set a password first." }, 401, cors);
-    }
-  } else {
-    if (!current_password || typeof current_password !== 'string' || current_password.length > 200) {
-      return res({ error: 'Current password required to delete account' }, 400, cors);
-    }
-    const ok = await recheckPassword(env, String(user.email).toLowerCase(), current_password, user.password_hash);
-    if (!ok) return res({ error: 'Current password is incorrect' }, 401, cors);
+  if (!current_password || typeof current_password !== 'string' || current_password.length > 200) {
+    return res({ error: 'Current password required to delete account' }, 400, cors);
   }
+  const ok = await recheckPassword(env, String(user.email).toLowerCase(), current_password, user.password_hash);
+  if (!ok) return res({ error: 'Current password is incorrect' }, 401, cors);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM renewal_watchlist WHERE user_id=?').bind(uid),
     env.DB.prepare('DELETE FROM death_row WHERE user_id=?').bind(uid),
@@ -1335,14 +1118,13 @@ async function getSubs(uid, env, cors) {
   return res(r.results || [], 200, cors);
 }
 
-async function addSub(uid, request, env, hubPro, cors) {
-  if (!hasProAccess(hubPro)) {
+async function addSub(uid, request, env, cors) {
+  if (!hasProAccess()) {
     const count = await env.DB.prepare('SELECT COUNT(*) as n FROM subscriptions WHERE user_id=?').bind(uid).first();
     if (count.n >= FREE_BURIALS) {
       return res({
         error: 'Pro required',
         feature: 'unlimited-burials',
-        upgrade_url: upgradeUrl('unlimited-burials'),
       }, 402, cors);
     }
   }
@@ -1412,14 +1194,13 @@ async function getDeathRow(uid, env, cors) {
   return res(r.results || [], 200, cors);
 }
 
-async function addDeathRow(uid, request, env, hubPro, cors) {
-  if (!hasProAccess(hubPro)) {
+async function addDeathRow(uid, request, env, cors) {
+  if (!hasProAccess()) {
     const count = await env.DB.prepare('SELECT COUNT(*) as n FROM death_row WHERE user_id=?').bind(uid).first();
     if (count.n >= FREE_LAST_RITES) {
       return res({
         error: 'Pro required',
         feature: 'unlimited-death-row',
-        upgrade_url: upgradeUrl('unlimited-death-row'),
       }, 402, cors);
     }
   }
@@ -1450,17 +1231,16 @@ async function deleteDeathRow(uid, drId, env, cors) {
   return res({ success: true }, 200, cors);
 }
 
-async function executeDeathRow(uid, drId, request, env, hubPro, cors) {
+async function executeDeathRow(uid, drId, request, env, cors) {
   const item = await env.DB.prepare('SELECT * FROM death_row WHERE id=? AND user_id=?').bind(drId, uid).first();
   if (!item) return res({ error: 'Not found' }, 404, cors);
 
-  if (!hasProAccess(hubPro)) {
+  if (!hasProAccess()) {
     const count = await env.DB.prepare('SELECT COUNT(*) as n FROM subscriptions WHERE user_id=?').bind(uid).first();
     if (count.n >= FREE_BURIALS) {
       return res({
         error: 'Pro required',
         feature: 'unlimited-burials',
-        upgrade_url: upgradeUrl('unlimited-burials'),
       }, 402, cors);
     }
   }
@@ -1485,50 +1265,13 @@ async function executeDeathRow(uid, drId, request, env, hubPro, cors) {
   return res({ id, name: item.name, monthly_cost: item.monthly_cost, category: item.category, cancelled_date: cancelled_date || now.slice(0, 10), created_at: now }, 200, cors);
 }
 
-// ── Pro token refresh proxy ─────────────────────────────────────────────────
-// The hub JWT stored client-side expires; rather than silently dropping a Pro
-// user to free, the client sends us its stored token and we relay it
-// server-side to the hub's refresh endpoint, passing the JSON + status straight
-// through. Client-demand only — never polled.
-// Hub responses: 200 {valid:true,token,pro_until} | 200 {valid:false} | 400 | 429 (60/min/IP).
-async function proRefresh(request, env, cors) {
-  const body = (await readJson(request)) || {};
-  const token = body.token;
-  if (typeof token !== 'string' || token.length === 0 || token.length > 2048) {
-    return res({ valid: false }, 400, cors);
-  }
-  // Optional: PRO_REFRESH_URL is the hub's token refresh endpoint. Unset = off.
-  if (!env.PRO_REFRESH_URL) return res({ error: 'Pro refresh is off on this server.' }, 404, cors);
-  // Light per-IP limit so this proxy can't be used to hammer the hub.
-  const rl = await rateLimit(request, env, 'pro-refresh', 20, 60, undefined, cors);
-  if (rl) return rl;
-  try {
-    const upstream = await fetch(env.PRO_REFRESH_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
-    });
-    const data = await upstream.json().catch(() => null);
-    // No `valid` field on upstream failures — the client only removes its token
-    // on an explicit valid:false, so a hub outage never demotes anyone.
-    if (data === null) return res({ error: 'Upstream error' }, 502, cors);
-    // A hub 5xx passes through, but it's the hub's error, not ours: no alert email.
-    const out = res(data, upstream.status, cors);
-    return upstream.status >= 500 ? markNoAlert(out) : out;
-  } catch (e) {
-    console.error('pro-refresh upstream failed', e.message);
-    return res({ error: 'Upstream unreachable' }, 502, cors);
-  }
-}
-
 // ── Pro-only Renewal Watchlist ──────────────────────────────────────────────
 
-function requirePro(hubPro, featureId, cors) {
-  if (hasProAccess(hubPro)) return null;
+function requirePro(featureId, cors) {
+  if (hasProAccess()) return null;
   return res({
     error: 'Pro required',
     feature: featureId,
-    upgrade_url: upgradeUrl(featureId),
   }, 402, cors);
 }
 
@@ -1540,8 +1283,8 @@ function isValidUrl(s) {
   return /^https?:\/\//i.test(s);
 }
 
-async function getWatchlist(uid, env, hubPro, cors) {
-  const blocked = requirePro(hubPro, 'renewal-watchlist', cors);
+async function getWatchlist(uid, env, cors) {
+  const blocked = requirePro('renewal-watchlist', cors);
   if (blocked) return blocked;
   const items = await env.DB.prepare(
     'SELECT id, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url, notes, last_warned_at, billing_cycle, reminder_mode, created_at FROM renewal_watchlist WHERE user_id=? ORDER BY next_renewal_date ASC'
@@ -1549,8 +1292,8 @@ async function getWatchlist(uid, env, hubPro, cors) {
   return res({ items: items.results || [] }, 200, cors);
 }
 
-async function addWatchlist(uid, request, env, hubPro, cors) {
-  const blocked = requirePro(hubPro, 'renewal-watchlist', cors);
+async function addWatchlist(uid, request, env, cors) {
+  const blocked = requirePro('renewal-watchlist', cors);
   if (blocked) return blocked;
   const body = (await readJson(request)) || {};
   const { name, monthly_cost, category = 'other', next_renewal_date, warning_days = '7,1', cancel_url = null, notes = null, billing_cycle = 'monthly', reminder_mode = 'cancel' } = body;
@@ -1588,8 +1331,8 @@ async function addWatchlist(uid, request, env, hubPro, cors) {
   return res({ id, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url, notes, billing_cycle, reminder_mode, created_at }, 200, cors);
 }
 
-async function updateWatchlist(uid, request, env, hubPro, cors) {
-  const blocked = requirePro(hubPro, 'renewal-watchlist', cors);
+async function updateWatchlist(uid, request, env, cors) {
+  const blocked = requirePro('renewal-watchlist', cors);
   if (blocked) return blocked;
   const { id, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url, notes, billing_cycle, reminder_mode } = (await readJson(request)) || {};
   if (!id || typeof id !== 'string' || id.length > 64) return res({ error: 'id required' }, 400, cors);
@@ -1645,92 +1388,13 @@ async function updateWatchlist(uid, request, env, hubPro, cors) {
   return res({ id, updated: true }, 200, cors);
 }
 
-async function deleteWatchlist(uid, request, env, hubPro, cors) {
-  const blocked = requirePro(hubPro, 'renewal-watchlist', cors);
+async function deleteWatchlist(uid, request, env, cors) {
+  const blocked = requirePro('renewal-watchlist', cors);
   if (blocked) return blocked;
   const { id } = (await readJson(request)) || {};
   if (!id || typeof id !== 'string' || id.length > 64) return res({ error: 'id required' }, 400, cors);
   await env.DB.prepare('DELETE FROM renewal_watchlist WHERE id=? AND user_id=?').bind(id, uid).run();
   return res({ deleted: true }, 200, cors);
-}
-
-// ── Recap stats endpoint ───────────────────────────────────
-// Called by a connected Pro hub's recap job with the shared RECAP_SERVICE_SECRET.
-// The hub decides who is Pro; this endpoint only reports a user's month.
-
-function timingSafeEqualStr(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-// Same thresholds as TIERS in public/app.js — keep in sync.
-function tierForMonthlyRate(rate) {
-  if (rate >= 500) return 'Grim Reaper';
-  if (rate >= 200) return 'Undertaker';
-  if (rate >= 100) return 'Gravedigger';
-  if (rate >= 50) return 'Mourner';
-  return 'Ghost';
-}
-
-async function serviceRecap(url, request, env, cors) {
-  const provided = request.headers.get('X-Internal-Secret') || '';
-  if (!env.RECAP_SERVICE_SECRET || !timingSafeEqualStr(provided, env.RECAP_SERVICE_SECRET)) {
-    return res({ error: 'Unauthorized' }, 401, cors);
-  }
-  const email = (url.searchParams.get('email') || '').trim().toLowerCase();
-  const start = url.searchParams.get('start') || '';
-  const end = url.searchParams.get('end') || '';
-  if (!email || !isRealDate(start) || !isRealDate(end)) {
-    return res({ error: 'email, start, end required' }, 400, cors);
-  }
-  const user = await env.DB.prepare('SELECT id FROM users WHERE email=?').bind(email).first();
-  if (!user) return res({ found: false }, 200, cors);
-
-  const subs = await env.DB.prepare(
-    'SELECT name, monthly_cost, cancelled_date FROM subscriptions WHERE user_id=?'
-  ).bind(user.id).all();
-  const all = subs.results || [];
-  const periodDays = Math.max(1, Math.round((new Date(end) - new Date(start)) / 86400000) + 1);
-  // Savings realized inside the window: full monthly_cost for subs buried
-  // before it, prorated by day for subs buried mid-window.
-  let savedInPeriod = 0;
-  const newBurials = [];
-  for (const s of all) {
-    const c = s.cancelled_date || '';
-    if (c > end) continue;
-    if (c >= start) {
-      newBurials.push({ name: s.name, monthly_cost: s.monthly_cost });
-      const daysSaved = Math.round((new Date(end) - new Date(c)) / 86400000) + 1;
-      savedInPeriod += s.monthly_cost * (daysSaved / periodDays);
-    } else {
-      savedInPeriod += s.monthly_cost;
-    }
-  }
-  const monthlyRate = all.reduce((t, s) => t + (s.monthly_cost || 0), 0);
-  const dr = await env.DB.prepare('SELECT COUNT(*) AS n FROM death_row WHERE user_id=?').bind(user.id).first();
-  const today = new Date().toISOString().slice(0, 10);
-  const thirtyOut = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
-  const upcoming = await env.DB.prepare(
-    'SELECT name, next_renewal_date, reminder_mode FROM renewal_watchlist WHERE user_id=? AND next_renewal_date BETWEEN ? AND ? ORDER BY next_renewal_date ASC LIMIT 10'
-  ).bind(user.id, today, thirtyOut).all();
-
-  return res({
-    found: true,
-    stats: {
-      buried_total: all.length,
-      monthly_rate: Math.round(monthlyRate * 100) / 100,
-      saved_in_period: Math.round(savedInPeriod * 100) / 100,
-      new_burials: newBurials.slice(0, 10),
-      tier: tierForMonthlyRate(monthlyRate),
-      death_row_count: dr?.n || 0,
-      upcoming_renewals: upcoming.results || [],
-      // Never send a "$0 stayed in your pocket" month: skip unless the period
-      // had real savings or a fresh burial.
-      skip: savedInPeriod === 0 && newBurials.length === 0,
-    },
-  }, 200, cors);
 }
 
 // ── Scheduled: daily renewal warning emails ─────────────────────────────────
@@ -1771,15 +1435,9 @@ async function sendRenewalWarnings(env) {
   // more than DAILY_SEND_MAX per UTC day in total (counted in D1). Anything
   // left over keeps its old last_warned_at, so it's still due on the next run.
   const fair = planFairSends(due.map(d => ({ ...d, user_id: d.item.user_id, next_renewal_date: d.item.next_renewal_date })), PER_USER_PER_RUN);
-  // Renewal Alerts are Pro-only, and Pro can end after rows were added. Ask
-  // the hub once per account. A clear "not Pro" skips that account (its rows
-  // keep their last_warned_at, so renewing Pro picks them right back up). A
-  // lookup that fails still sends, so a hub hiccup never costs a paying user
-  // a warning. Accounts with no answer at all (past the lookup cap) wait.
-  const proState = await proStateForUsers(env, fair);
-  const plan = fair.filter(r => proState.get(r.user_id) === 'pro' || proState.get(r.user_id) === 'unknown');
-  const skipped = fair.length - plan.length;
-  if (skipped) console.log(`Renewal warnings: ${skipped} skipped (no current Pro, or past the lookup cap)`);
+  // Renewal Alerts are Pro-only, so a warning goes out only where hasProAccess()
+  // says yes. On a copy that is nobody, and this job sends nothing.
+  const plan = fair.filter(() => hasProAccess());
   let granted = 0;
   try {
     granted = await claimDailySends(env, plan.length, DAILY_SEND_MAX);

@@ -32,15 +32,8 @@ FROM_EMAIL = "Subscription Graveyard <noreply@example.com>"
 ALERT_WEBHOOK_URL = ""
 SIGNUP_WEBHOOK_URL = ""
 FEEDBACK_WEBHOOK_URL = ""
-# Optional Pro hub hookup. Blank = everyone is on the free plan (caps at the top of src/worker.js).
-PRO_LOOKUP_URL = ""
-PRO_REFRESH_URL = ""
-# With a hub connected (HUB_JWT_SECRET set): where Go Pro sends people. Blank hides Go Pro.
-UPGRADE_URL = ""
-# Optional price line in the Pro popup, e.g. "$5 a month". Blank shows no price.
-PRO_PRICE_TEXT = ""
+# Everyone is on the free plan. Its caps are at the top of src/worker.js.
 
 # Secrets: set each with `npx wrangler secret put NAME`. See .dev.vars.example.
 # Required: JWT_SECRET, RESEND_API_KEY
-# Optional: ALERT_TOKEN, SIGNUP_WEBHOOK_SECRET, HUB_JWT_SECRET, HUB_LOOKUP_SECRET, RECAP_SERVICE_SECRET
-# (the three hub secrets need 32+ characters each, or they count as not set)
+# Optional: ALERT_TOKEN, SIGNUP_WEBHOOK_SECRET

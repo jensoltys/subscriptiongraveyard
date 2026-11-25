@@ -71,7 +71,6 @@ a:hover{color:var(--primary-d)}
   <li><strong>Renewal Watchlist data (Pro).</strong> The upcoming renewals you ask us to warn you about (name, monthly cost, category, next renewal date, billing cycle, how many days ahead to warn you, whether the reminder is a cancel or a negotiate reminder, an optional cancel URL, and optional notes).</li>
   <li><strong>Security data.</strong> A bounded record of failed login attempts and rate-limit counters, keyed by a one-way hash of your IP address or by your email address, used solely to throttle abuse. Password-reset and email-verification tokens are stored as SHA-256 hashes so a database snapshot leak cannot directly compromise a pending reset.</li>
   <li><strong>Security log.</strong> When someone logs in, fails to log in, changes or resets a password, or deletes an account, we write one line to our server log with the event type, your user ID or a one-way hash of your email, and a one-way hash of the IP address. It never holds your password, your login token, your raw email or your raw IP address.</li>
-  <li><strong>Cross-app Pro status.</strong> If you upgrade to Pro on the App Hub, this Service receives a signed token from App Hub that confirms your Pro status and your email. We do not receive your Stripe payment details. Card numbers, CVV, and other payment data stay with Stripe and App Hub. <strong>(EDIT OR DELETE THIS if your copy has no Pro hub.)</strong></li>
   <li><strong>Newsletter consent.</strong> Subscription Graveyard does not offer a newsletter sign-up. Your account record carries a newsletter-consent flag that stays off unless you explicitly opt in somewhere that we add one in the future.</li>
 </ul>
 <p>We do not run analytics on your subscription data, and we do not read it for any purpose other than showing it back to you and sending the reminders you asked for.</p>
@@ -81,7 +80,6 @@ a:hover{color:var(--primary-d)}
   <li>To create and secure your account (legal basis: contract).</li>
   <li>To store the burials, Last Rites entries, and watchlist items you ask us to store (legal basis: contract).</li>
   <li>To send Pro renewal and negotiation reminder emails on the schedule you set (legal basis: contract).</li>
-  <li>To recognize you across connected apps when you have a Pro subscription (legal basis: contract).</li>
   <li>To prevent brute-force login, credential stuffing, and abuse (legal basis: legitimate interest).</li>
   <li>To send you transactional emails (email verification, password reset) (legal basis: contract).</li>
 </ul>
@@ -91,8 +89,6 @@ a:hover{color:var(--primary-d)}
 <ul>
   <li><strong>Cloudflare</strong> hosts the Service and our database (Cloudflare Workers + D1).</li>
   <li><strong>Resend</strong> sends transactional email: email verification, password reset, and Pro renewal warnings.</li>
-  <li><strong>The App Hub</strong> (only if this site connects one) issues a signed Pro token that this Service checks to turn on Pro features. When you log in, we send your email to App Hub to ask whether you have Pro, and when a saved Pro token runs out, we send it back to App Hub for a fresh one. App Hub uses <strong>Stripe</strong> for payments. Stripe never talks to Subscription Graveyard directly. <strong>(EDIT OR DELETE THIS if your copy has no Pro hub.)</strong></li>
-  <li><strong>Pro recap emails, through App Hub.</strong> If you have Pro and haven't turned recaps off, App Hub asks this Service once a month for a summary of your previous month: how many subscriptions you've buried, your monthly savings rate, what you saved that month, the names and monthly costs of up to 10 new burials, your Last Rites count, and the names, dates, and reminder types of up to 10 watchlist renewals coming up in the next 30 days. App Hub turns that into an email and sends it through Resend. You can turn recaps off in App Hub or with the unsubscribe link in any recap. <strong>(EDIT OR DELETE THIS if your copy has no Pro hub.)</strong></li>
   <li><strong>Cloudflare Web Analytics</strong>, if this site turns it on, counts page views. Cloudflare says it doesn't use cookies or local storage for this and doesn't fingerprint visitors.</li>
   <li><strong>Google Fonts.</strong> Our pages load fonts from Google (fonts.googleapis.com and fonts.gstatic.com), which sends your IP address and browser details to Google when the page loads.</li>
 </ul>
@@ -106,7 +102,7 @@ a:hover{color:var(--primary-d)}
 </ul>
 
 <h2>5. Cookies and local storage</h2>
-<p>To keep you logged in, we set one cookie named <code>sg_session</code>. It holds a signed login token, it's marked HttpOnly so scripts on the page can't read it, it's only sent to Subscription Graveyard over HTTPS, and it lasts 30 days or until you log out, whichever comes first. We don't keep your login in browser local storage anymore. If you have Pro, we keep a Pro entitlement token in your browser's local storage. We also store small interface flags in your browser (whether you have seen the onboarding overlay and the tour, and which savings milestones you have already been shown). If you try a sample burial before you have an account, the name and monthly price you type stay in your browser's local storage (<code>sg_guest_sub</code>). They aren't sent to us until you sign up or log in, and then they move into your account. Once the sample is more than 2 hours old it's thrown out instead of moved in, and logging out deletes it too. While you're still typing it, before you press Bury it, what you've typed is kept in this browser tab's session storage (<code>sg_guest_draft</code>) so going back from another page doesn't wipe it. That goes away when you close the tab. We do not use advertising cookies, third-party tracking pixels, or cross-site analytics.</p>
+<p>To keep you logged in, we set one cookie named <code>sg_session</code>. It holds a signed login token, it's marked HttpOnly so scripts on the page can't read it, it's only sent to Subscription Graveyard over HTTPS, and it lasts 30 days or until you log out, whichever comes first. We don't keep your login in browser local storage anymore. We also store small interface flags in your browser (whether you have seen the onboarding overlay and the tour, and which savings milestones you have already been shown). If you try a sample burial before you have an account, the name and monthly price you type stay in your browser's local storage (<code>sg_guest_sub</code>). They aren't sent to us until you sign up or log in, and then they move into your account. Once the sample is more than 2 hours old it's thrown out instead of moved in, and logging out deletes it too. While you're still typing it, before you press Bury it, what you've typed is kept in this browser tab's session storage (<code>sg_guest_draft</code>) so going back from another page doesn't wipe it. That goes away when you close the tab. We do not use advertising cookies, third-party tracking pixels, or cross-site analytics.</p>
 
 <h2>6. Do Not Track</h2>
 <p>Some browsers can send a "Do Not Track" signal. Subscription Graveyard doesn't use advertising or tracking tools that follow you across other websites, so it works the same whether or not your browser sends that signal. We don't let any third party collect information about your activity on Subscription Graveyard to track you across other sites over time.</p>
@@ -116,7 +112,7 @@ a:hover{color:var(--primary-d)}
 <ul>
   <li><strong>Access</strong> the personal data we hold about you. Open <strong>Account settings</strong> in the footer and use <strong>Export my data</strong> to download every record tied to your account as JSON.</li>
   <li><strong>Correct</strong> inaccurate data (edit your burials, Last Rites entries, or watchlist items).</li>
-  <li><strong>Delete</strong> your account and all your data (Account settings &rarr; Delete my account). You'll be asked for your current password. If you signed up through the App Hub and never set a password, you type DELETE instead and we check the App Hub sign-in on that device. Deletion is immediate and we can't undo it. Deleting your account doesn't cancel an App Hub Pro subscription. Cancel that in the App Hub.</li>
+  <li><strong>Delete</strong> your account and all your data (Account settings &rarr; Delete my account). You'll be asked for your current password. Deletion is immediate and we can't undo it.</li>
   <li><strong>Lodge a complaint</strong> with your local data protection authority.</li>
 </ul>
 <p>For anything that requires our help (CCPA right-to-know, GDPR Article 15 statement, dispute over a deletion), email <a href="mailto:privacy@example.com">privacy@example.com</a> from the address tied to your account. We respond within 30 days (45 days for California requests).</p>
@@ -136,13 +132,10 @@ a:hover{color:var(--primary-d)}
 <h2>12. California residents</h2>
 <p>If you're a California resident, you have the rights described in Section 7 above (right to know, delete, correct) under the CCPA/CPRA. You also have the right to opt out of the sale or sharing of your personal information. We don't sell or share personal information for cross-context behavioral advertising. See our <a href="/legal/do-not-sell">Do Not Sell or Share My Personal Information</a> page for the formal statement.</p>
 
-<h2>13. Cross-app Pro verification</h2>
-<p><strong>(EDIT OR DELETE THIS if your copy has no Pro hub.)</strong> If you have a Pro subscription on the App Hub, this Service receives a signed JWT containing only your email and your Pro expiration date. We verify the signature locally using a shared secret. No payment details, no profile data beyond email, and no usage data from other apps is shared with this Service.</p>
-
-<h2>14. Changes to this policy</h2>
+<h2>13. Changes to this policy</h2>
 <p>If we update this policy in a way that materially changes how we handle your data, we will notify you by email and post a notice on the Service. The "Last updated" date at the top will always reflect the current version.</p>
 
-<h2>15. Contact</h2>
+<h2>14. Contact</h2>
 <p>Questions about this policy or your data:</p>
 <p>
 YOUR COMPANY NAME<br>
@@ -151,7 +144,7 @@ USA<br>
 <a href="mailto:privacy@example.com">privacy@example.com</a>
 </p>
 
-<p class="foot-links"><a href="/legal/privacy">Privacy</a> &middot; <a href="/legal/terms">Terms of Service</a> &middot; <a href="/legal/accessibility">Accessibility</a> &middot; <a href="/legal/do-not-sell">Do Not Sell My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Open source</a></p>
+<p class="foot-links"><a href="/legal/privacy">Privacy</a> &middot; <a href="/legal/terms">Terms of Service</a> &middot; <a href="/legal/accessibility">Accessibility</a> &middot; <a href="/legal/do-not-sell">Do Not Sell My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Source code</a></p>
 <p class="muted" style="font-size:.8rem">Contact <a href="mailto:support@example.com">support@example.com</a> &middot; &copy; <span class="jbi-year">2026</span> YOUR COMPANY NAME &middot; YOUR BUSINESS ADDRESS</p>
 <script src="/footer-year.js" defer></script>
 </div>

@@ -15,7 +15,6 @@ import worker from '../src/worker.js';
 
 const ORIGIN = 'https://subscriptiongraveyard.app';
 const SECRET = 'test-secret-test-secret-test-secret-1234';
-const HUB_SECRET = 'hub-secret-hub-secret-hub-secret-12';
 const RECAP_SECRET = 'recap-secret-recap-secret-recap-1234';
 
 const b64 = (s) => Buffer.from(s).toString('base64url');
@@ -27,7 +26,6 @@ async function hs256(payload, secret) {
 }
 const exp = () => Math.floor(Date.now() / 1000) + 3600;
 const session = (tv = 0) => hs256({ sub: 'u1', tv, exp: exp() }, SECRET);
-const proToken = () => hs256({ v: 1, email: 'a@example.com', pro_until: '2099-01-01T00:00:00Z', iss: 'app-hub', iat: exp() - 3600, exp: exp() }, HUB_SECRET);
 
 // A recording D1 stand-in. `over` lets a test answer specific statements.
 function makeEnv({ user, over = {}, extra = {} } = {}) {
@@ -65,7 +63,7 @@ function makeEnv({ user, over = {}, extra = {} } = {}) {
       return out;
     },
   };
-  return { JWT_SECRET: SECRET, HUB_JWT_SECRET: HUB_SECRET, DB, log, ...extra };
+  return { JWT_SECRET: SECRET, DB, log, ...extra };
 }
 const writes = (env, re) => env.log.filter((l) => l.op === 'run' && re.test(l.sql));
 
@@ -112,21 +110,6 @@ test('dates: updating a subscription refuses a bad date and takes a good one', a
   assert.equal(writes(env, /UPDATE subscriptions/).length, 0);
   assert.equal((await call(env, '/api/subscriptions/s1', { method: 'PUT', cookie, body: { cancelled_date: '2026-01-06', started_date: null } })).status, 200);
   assert.equal(writes(env, /UPDATE subscriptions/).length, 1);
-});
-
-test('dates: the watchlist refuses an impossible renewal date on add and on update', async () => {
-  const env = makeEnv();
-  const cookie = await session();
-  const headers = { 'X-Hub-Pro': await proToken() };
-  for (const d of ['2020-13-45', ['2026-12-01'], '2026-02-30']) {
-    const add = await call(env, '/api/watchlist', { method: 'POST', cookie, headers, body: { name: 'Hulu', monthly_cost: 9, next_renewal_date: d } });
-    assert.equal(add.status, 400, `add ${JSON.stringify(d)}`);
-    const upd = await call(env, '/api/watchlist', { method: 'PUT', cookie, headers, body: { id: 'w1', next_renewal_date: d } });
-    assert.equal(upd.status, 400, `update ${JSON.stringify(d)}`);
-  }
-  assert.equal(writes(env, /INSERT INTO renewal_watchlist|UPDATE renewal_watchlist/).length, 0);
-  const ok = await call(env, '/api/watchlist', { method: 'POST', cookie, headers, body: { name: 'Hulu', monthly_cost: 9, next_renewal_date: '2026-12-01' } });
-  assert.equal(ok.status, 200);
 });
 
 test('cron: a bad date in the middle is skipped and every good row still rolls forward', async () => {

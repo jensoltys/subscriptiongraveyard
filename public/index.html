@@ -57,7 +57,7 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
 @keyframes meshFloat4{0%,100%{transform:translate(0,0)}50%{transform:translate(-8%,6%)}}
 
 /* ===== AUTH ===== */
-/* Boot screen: held up while a stored session or a hub token is exchanged, so the
+/* Boot screen: held up while a stored session is checked, so the
    logged-out card never paints over a sign-in that is already on its way in. */
 .boot-screen{position:fixed;inset:0;z-index:101;background:linear-gradient(180deg,var(--bg) 0%,var(--bg2) 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:20px;text-align:center}
 .boot-dot{width:12px;height:12px;border-radius:50%;background:var(--primary);animation:bootPulse 1.1s ease-in-out infinite}
@@ -561,8 +561,7 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
      Left visible in the markup so the landing copy stays readable to anything that
      does not run scripts. The boot screen above covers it on first paint, and the
      boot gate in app.js decides within its first statements which of the two the
-     reader actually gets. Arriving here from the hub used to paint this whole card
-     for about half a second while hub-sso ran. -->
+     reader actually gets. -->
 <div class="auth-screen" id="auth-screen">
   <div class="auth-split">
     <div class="auth-promo" role="complementary" aria-label="What Subscription Graveyard does">
@@ -637,7 +636,7 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
         &middot;
         <a href="/legal/accessibility">Accessibility</a>
         &middot;
-        <a href="/legal/do-not-sell">Do Not Sell or Share My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Open source</a>
+        <a href="/legal/do-not-sell">Do Not Sell or Share My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Source code</a>
       </div>
       <div class="auth-meta">Contact <a href="mailto:support@example.com">support@example.com</a> &middot; &copy; <span class="jbi-year">2026</span> YOUR COMPANY NAME &middot; YOUR BUSINESS ADDRESS &middot; Not affiliated with or endorsed by Netflix, Disney+, Hulu or any service named here. Their names are trademarks of their respective owners.</div>
     </section>
@@ -698,7 +697,7 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
         &middot;
         <a href="/legal/accessibility">Accessibility</a>
         &middot;
-        <a href="/legal/do-not-sell">Do Not Sell or Share My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Open source</a>
+        <a href="/legal/do-not-sell">Do Not Sell or Share My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Source code</a>
       </div>
       <div class="auth-meta">Contact <a href="mailto:support@example.com">support@example.com</a> &middot; &copy; <span class="jbi-year">2026</span> YOUR COMPANY NAME &middot; YOUR BUSINESS ADDRESS &middot; Not affiliated with or endorsed by Netflix, Disney+, Hulu or any service named here. Their names are trademarks of their respective owners.</div>
     </div>
@@ -713,7 +712,7 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
     <div class="auth-fg"><label class="auth-label" for="reset-pw">New Password</label><input class="auth-input" type="password" id="reset-pw" name="new-password" required minlength="10" maxlength="200" autocomplete="new-password"/></div>
     <button class="auth-btn" type="button" id="reset-confirm-btn">Reset Password</button>
     <div class="auth-privacy">
-      <a href="/legal/privacy">Privacy Policy</a> &middot; <a href="/legal/terms">Terms</a> &middot; <a href="/legal/do-not-sell">Do Not Sell or Share My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Open source</a>
+      <a href="/legal/privacy">Privacy Policy</a> &middot; <a href="/legal/terms">Terms</a> &middot; <a href="/legal/do-not-sell">Do Not Sell or Share My Info</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Source code</a>
     </div>
     <div class="auth-meta">Contact <a href="mailto:support@example.com">support@example.com</a> &middot; &copy; <span class="jbi-year">2026</span> YOUR COMPANY NAME &middot; YOUR BUSINESS ADDRESS &middot; Not affiliated with or endorsed by Netflix, Disney+, Hulu or any service named here. Their names are trademarks of their respective owners.</div>
   </div>
@@ -901,7 +900,7 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
 
   <!-- FOOTER: legal links + tucked-away account controls -->
   <footer class="app-footer">
-    <nav class="footer-legal" aria-label="More apps" style="margin-bottom:8px"><a href="https://jenbuiltit.com/app-hub" style="font-weight:700">Browse all apps in the App Hub</a></nav>
+    <nav class="footer-legal" aria-label="Credit" style="margin-bottom:8px"><a href="https://subscriptiongraveyard.app" target="_blank" rel="noopener noreferrer">Powered by Subscription Graveyard</a></nav>
     <nav class="footer-legal" aria-label="Legal and program links">
       <a href="/guide">Guide</a>
       <span>&middot;</span>
@@ -913,7 +912,7 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
       <span>&middot;</span>
       <a href="/legal/do-not-sell">Do Not Sell or Share My Info</a>
       <span>&middot;</span>
-      <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Open source</a>
+      <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Source code</a>
     </nav>
     <div class="footer-meta">Contact <a href="mailto:support@example.com">support@example.com</a> &middot; &copy; <span class="jbi-year">2026</span> YOUR COMPANY NAME &middot; YOUR BUSINESS ADDRESS &middot; Not affiliated with or endorsed by Netflix, Disney+, Hulu or any service named here. Their names are trademarks of their respective owners.</div>
     <details class="footer-account">
@@ -963,12 +962,12 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
     <h3>privacy policy</h3>
     <p style="font-size:.72rem;color:var(--muted);margin-bottom:8px">Last updated: August 1, 2026 &middot; Operator: YOUR COMPANY NAME, YOUR BUSINESS ADDRESS</p>
     <p>Subscription Graveyard stores your email (for login), a salted hash of your password, the time zone your browser reports (so renewal warnings arrive on the right day), the canceled subscriptions you bury ("Graveyard"), the planned cancellations you track ("Last Rites"), the upcoming renewals you track ("Renewal Watchlist"), and rate-limit records keyed by your IP or email so nobody can brute-force your account.</p>
-    <p><strong>Who we share with.</strong> Cloudflare hosts the app and database. Resend sends transactional emails (verification, password reset, renewal warnings). If this site is connected to a Pro hub, that hub issues the signed token that unlocks Pro. We do NOT sell your personal data and do NOT share it with advertisers.</p>
+    <p><strong>Who we share with.</strong> Cloudflare hosts the app and database. Resend sends transactional emails (verification, password reset, renewal warnings). We do NOT sell your personal data and do NOT share it with advertisers.</p>
     <p><strong>How long we keep it.</strong> Account + content data: as long as your account exists. Security data (rate-limit rows, failed logins): purged automatically when the window expires. There is no newsletter sign-up in this app and we do not send marketing email.</p>
     <p><strong>Your rights (GDPR, UK GDPR, CCPA/CPRA).</strong> You may access, correct, export, or delete your data. Open <strong>Account settings</strong> at the bottom of the app: <strong>Export my data</strong> downloads a JSON copy, and <strong>Delete my account</strong> permanently deletes everything. For other requests email <a href="mailto:privacy@example.com">privacy@example.com</a>.</p>
     <p><strong>Children.</strong> The Service isn't meant for anyone under 18, and we don't knowingly collect personal data from them. If you believe a child has created an account, email <a href="mailto:privacy@example.com">privacy@example.com</a> and we will delete it.</p>
     <p>Some tips link to other apps and posts by Jen Built It, the app's maker.</p>
-    <p style="margin-top:12px"><a href="/legal/privacy" style="color:var(--primary)">Read the full privacy policy</a> &middot; <a href="/legal/do-not-sell" style="color:var(--primary)">Do Not Sell or Share My Personal Information</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Open source</a></p>
+    <p style="margin-top:12px"><a href="/legal/privacy" style="color:var(--primary)">Read the full privacy policy</a> &middot; <a href="/legal/do-not-sell" style="color:var(--primary)">Do Not Sell or Share My Personal Information</a> &middot; <a href="https://github.com/jensoltys/subscriptiongraveyard" target="_blank" rel="noopener noreferrer">Source code</a></p>
     <button class="btn btn-green btn-sm" type="button" id="privacy-close-btn" style="margin-top:12px">close</button>
   </div>
 </div>
@@ -978,22 +977,12 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
   <div class="modal-box" style="max-width:380px;text-align:center">
     <h3 style="color:var(--blood)">delete account</h3>
     <p>This permanently deletes your account and all data. Cannot be undone.</p>
-    <p data-pro-on hidden style="font-size:.75rem;color:var(--muted);margin-top:8px"><strong>Paying for Pro?</strong> Deleting your Graveyard account doesn't cancel it. Cancel Pro wherever you bought it.</p>
     <div id="delete-pw-row">
       <p style="font-size:.75rem;color:var(--muted);margin-top:8px">Enter your current password to confirm.</p>
       <div class="auth-fg" style="margin-top:12px;text-align:left">
         <label class="sr-only" for="delete-pw">Current password</label>
         <input class="auth-input" type="password" id="delete-pw" autocomplete="current-password" placeholder="Current password" minlength="10" maxlength="200"/>
       </div>
-      <button class="auth-forgot" type="button" id="delete-use-hub-btn" data-pro-on hidden>Signed up through the App Hub and never set a password?</button>
-    </div>
-    <div id="delete-hub-row" style="display:none">
-      <p style="font-size:.75rem;color:var(--muted);margin-top:8px">No password needed. We'll check the App Hub sign-in on this device instead. Type <strong>DELETE</strong> to confirm.</p>
-      <div class="auth-fg" style="margin-top:12px;text-align:left">
-        <label class="sr-only" for="delete-confirm-text">Type DELETE</label>
-        <input class="auth-input" type="text" id="delete-confirm-text" placeholder="DELETE" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="10"/>
-      </div>
-      <button class="auth-forgot" type="button" id="delete-use-pw-btn">I have a password</button>
     </div>
     <div id="delete-err" class="auth-err" style="text-align:left"></div>
     <div style="display:flex;gap:8px;margin-top:16px;justify-content:center">
@@ -1077,10 +1066,8 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
       </ul>
 
       <h3>Free and Pro</h3>
-      <p data-pro-off>Free covers 5 burials and 5 Last Rites, with every counter, rank and stat. Pro, with
+      <p>Free covers 5 burials and 5 Last Rites, with every counter, rank and stat. Pro, with
       no caps and renewal alerts, is on the hosted version at subscriptiongraveyard.app.</p>
-      <p data-pro-on hidden>Free covers 5 burials and 5 Last Rites, with every counter, rank and stat. Pro removes both
-      caps and adds renewal alerts with the negotiation script.</p>
 
       <p>Want the long version with pictures?
       <a href="/guide" target="_blank" rel="noopener">Read the full guide</a>. It opens in a new tab
@@ -1117,15 +1104,14 @@ body::after{content:'';position:fixed;inset:0;background-image:url("data:image/s
   <div class="pro-required-card">
     <div class="pro-required-badge">PRO</div>
     <h2 class="pro-required-title" id="pro-required-title">Pro feature</h2>
-    <p class="pro-required-desc" id="pro-required-desc">This feature is part of Pro.</p>
-    <p class="pro-required-price" id="pro-required-price" hidden></p>
+    <p class="pro-required-desc" id="pro-required-desc">This feature is part of Pro on the hosted version.</p>
     <div class="pro-required-actions">
       <button type="button" class="pro-required-cancel" data-action="close-pro-modal">Maybe later</button>
       <a class="pro-required-cta" id="pro-required-cta" href="#" target="_blank" rel="noopener">Go Pro</a>
     </div>
   </div>
 </div>
-<script src="/app.js?v=20261104b" defer></script>
+<script src="/app.js?v=20261125b" defer></script>
 <script src="/footer-year.js" defer></script>
 <!-- feedback-widget.js is lazy-loaded by app.js after login (logged-in users only) -->
 </body>

@@ -120,6 +120,10 @@ Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ---
 
+## Built with
+
+Subscription Graveyard is a Cloudflare Worker with a D1 database and a job that runs once a day. It uses Resend for signup codes, password resets and renewal warnings, and the tests run on Node's built-in test runner.
+
 ## Tests
 
 ```bash

@@ -55,7 +55,7 @@ async function captureLogs(fn) {
 }
 
 test('verify-code: unknown email and already-verified email get the same 400', async () => {
-  const mk = (user) => ({ JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB((sql) => /FROM users WHERE email/.test(sql) ? user : undefined) });
+  const mk = (user) => ({ AUTH_MAIL_MIN_MS: '0', JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB((sql) => /FROM users WHERE email/.test(sql) ? user : undefined) });
   const a = await call(post('/api/auth/verify-code', { email: 'nobody@example.com', code: '123456', password: 'whatever-pw-1' }), mk(null));
   const b = await call(post('/api/auth/verify-code', { email: 'real@example.com', code: '123456', password: 'whatever-pw-1' }), mk({ id: 'u1', email: 'real@example.com', email_verified: 1, token_version: 0 }));
   assert.equal(a.status, 400);
@@ -65,7 +65,7 @@ test('verify-code: unknown email and already-verified email get the same 400', a
 });
 
 test('a JSON null / array / oversized body is a 4xx, never a 500', async () => {
-  const env = { JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
+  const env = { AUTH_MAIL_MIN_MS: '0', JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
   for (const path of ['/api/auth/verify-code', '/api/auth/resend-verification', '/api/auth/reset-request']) {
     for (const body of ['null', '[]', '7', '{bad']) {
       const r = await call(post(path, body), env);
@@ -80,7 +80,7 @@ test('a JSON null / array / oversized body is a 4xx, never a 500', async () => {
 });
 
 test('per-IP rate-limit rows never store the raw IP', async () => {
-  const env = { JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
+  const env = { AUTH_MAIL_MIN_MS: '0', JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
   await call(post('/api/auth/reset-request', { email: 'x@example.com' }), env);
   const inserts = env.DB.log.filter(l => /INSERT INTO rate_limits/.test(l.sql));
   assert.ok(inserts.length > 0);
@@ -88,7 +88,7 @@ test('per-IP rate-limit rows never store the raw IP', async () => {
 });
 
 test('failed login writes one hashed auth log line, no raw email or IP', async () => {
-  const env = { JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
+  const env = { AUTH_MAIL_MIN_MS: '0', JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
   const lines = await captureLogs(() => call(post('/api/auth/login', { email: 'who@example.com', password: 'wrong-password-123' }), env));
   const evts = lines.filter(l => l.includes('"evt":"auth"')).map(l => JSON.parse(l));
   assert.equal(evts.length, 1);
@@ -106,7 +106,7 @@ test('password change sets a fresh session cookie for the new token_version and 
   const stored = `pbkdf2:${'00'.repeat(16)}:${Buffer.from(bits).toString('hex')}`;
   let tv = 0;
   const env = {
-    JWT_SECRET: 'test-secret-test-secret-test-secret-1234',
+    AUTH_MAIL_MIN_MS: '0', JWT_SECRET: 'test-secret-test-secret-test-secret-1234',
     DB: fakeDB((sql) => {
       if (/SELECT token_version FROM users/.test(sql)) return { token_version: tv };
       if (/SELECT (email, )?password_hash FROM users/.test(sql)) return { email: 'a@example.com', password_hash: stored };

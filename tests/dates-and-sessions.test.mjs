@@ -63,7 +63,7 @@ function makeEnv({ user, over = {}, extra = {} } = {}) {
       return out;
     },
   };
-  return { JWT_SECRET: SECRET, DB, log, ...extra };
+  return { AUTH_MAIL_MIN_MS: '0', JWT_SECRET: SECRET, DB, log, ...extra };
 }
 const writes = (env, re) => env.log.filter((l) => l.op === 'run' && re.test(l.sql));
 
@@ -212,7 +212,7 @@ test('reset-confirm: a used reset link also marks the account verified', async (
   const env = makeEnv({ user: { ...UNVERIFIED, id: 'u1', email: 'a@example.com' }, over: { first: (sql) => (/FROM reset_tokens WHERE token=\? AND used=0/.test(sql) ? { token: 'h', user_id: 'u1', expires_at: future, used: 0 } : undefined) } });
   const r = await call(env, '/api/auth/reset-confirm', { method: 'POST', body: { token: 'a'.repeat(64), password: 'brand-new-pass-77' } });
   assert.equal(r.status, 200);
-  const upd = writes(env, /UPDATE users SET password_hash=\?, token_version=COALESCE\(token_version,0\)\+1, email_verified=1, verified_at=COALESCE\(verified_at, \?\) WHERE id=\?/);
+  const upd = writes(env, /UPDATE users SET password_hash=\?, has_password=1, token_version=COALESCE\(token_version,0\)\+1, email_verified=1, verified_at=COALESCE\(verified_at, \?\) WHERE id=\?/);
   assert.equal(upd.length, 1);
   assert.equal(upd[0].args[2], 'u1');
 });

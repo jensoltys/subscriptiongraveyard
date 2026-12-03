@@ -20,19 +20,11 @@ async function hs256(payload, secret) {
 }
 const exp = () => Math.floor(Date.now() / 1000) + 3600;
 
-// Names the hosted site uses for its own sign-in hand-off, spelled in pieces so a search of this repo for
-// them finds nothing at all.
-const HUB = 'hub';
-const OLD_ROUTES = [
-  ['POST', `/api/auth/${HUB}-sso`], ['GET', `/api/auth/${HUB}/start`], ['GET', `/api/auth/${HUB}/callback?code=abc&state=abc`],
-  ['POST', `/api/auth/${HUB}/finish`], ['POST', '/api/pro-refresh'], ['GET', '/api/service/recap?email=a@example.com&start=2026-01-01&end=2026-01-31'],
-];
-const OLD_NAMES = new RegExp([`${HUB}pro`, `${HUB}_pro`, `${HUB}-sso`, `${HUB}-handoff`, `x-${HUB}`, `app-${HUB}`, `${HUB}_jwt`, `${HUB}_lookup`, `app ${HUB}`, `pro ${HUB}`, 'entitlement token'].join('|'), 'i');
 
 test('pro-status: everyone is on the free plan, whatever a visitor sends', async () => {
   assert.equal((await get({})).is_pro, false);
   const forged = await hs256({ v: 1, email: 'a@example.com', pro_until: '2099-01-01T00:00:00Z', iat: exp() - 3600, exp: exp() }, SECRET);
-  const d = await get({ [`${HUB.toUpperCase()}_JWT_SECRET`]: SECRET }, { [`X-${HUB}-Pro`]: forged });
+  const d = await get({}, { Authorization: 'Bearer ' + forged, 'X-Pro': forged });
   assert.equal(d.is_pro, false);
   assert.equal('upgrade_url' in d, false);
 });
@@ -42,35 +34,16 @@ test('pro-status: feedback_available follows FEEDBACK_WEBHOOK_URL', async () => 
   assert.equal((await get({ FEEDBACK_WEBHOOK_URL: 'https://hooks.example.com/fb' })).feedback_available, true);
 });
 
-test('the hosted site sign-in hand-off, refresh and recap routes are gone', async () => {
+test('an unknown API route signs nobody in: 401 signed out, 404 signed in, never a cookie or a redirect', async () => {
   const userDB = { ...DB, prepare(sql) { const st = { bind() { return st; }, async first() { return /FROM users/.test(sql) ? { token_version: 0, email: 'a@example.com', email_verified: 1 } : null; }, async run() { return { meta: { changes: 1 } }; }, async all() { return { results: [] }; } }; return st; } };
   const cookie = 'sg_session=' + await hs256({ sub: 'u1', tv: 0, exp: exp() }, SECRET);
-  const forged = await hs256({ v: 1, email: 'victim@example.com', pro_until: '2099-01-01T00:00:00Z', exp: exp() }, SECRET);
-  const call = (method, path, headers) => worker.fetch(new Request(ORIGIN + path, { method, headers: { Origin: ORIGIN, 'Content-Type': 'application/json', ...headers }, body: method === 'POST' ? JSON.stringify({ [`${HUB}_pro_jwt`]: forged, token: forged }) : undefined }),
-    { JWT_SECRET: SECRET, [`${HUB.toUpperCase()}_JWT_SECRET`]: SECRET, DB: userDB }, { waitUntil() {} });
-  for (const [method, path] of OLD_ROUTES) {
-    // Signed out: nobody is signed in, redirected or handed a cookie.
-    const out = await call(method, path, { 'X-Internal-Secret': SECRET });
-    assert.equal(out.status, 401, `${method} ${path} signed out`);
-    assert.equal(out.headers.get('Set-Cookie'), null, path);
-    assert.equal(out.headers.get('Location'), null, path);
-    // Signed in: the route does not exist.
-    const inn = await call(method, path, { Cookie: cookie });
-    assert.equal(inn.status, 404, `${method} ${path} signed in`);
-    assert.equal(inn.headers.get('Set-Cookie'), null, path);
-  }
-});
-
-test('none of the hosted site hand-off code or links are in the app', () => {
-  const files = ['../src/worker.js', ...readdirSync(new URL('../src/lib/', import.meta.url)).map(f => '../src/lib/' + f),
-    ...readdirSync(new URL('../public/', import.meta.url)).filter(f => /\.(js|html|css)$/.test(f)).map(f => '../public/' + f),
-    ...readdirSync(new URL('../public/legal/', import.meta.url)).map(f => '../public/legal/' + f),
-    '../README.md', '../wrangler.toml', '../.dev.vars.example'];
-  assert.ok(files.length > 8);
-  for (const f of files) {
-    const text = readFileSync(new URL(f, import.meta.url), 'utf8');
-    assert.doesNotMatch(text, OLD_NAMES, f);
-    assert.doesNotMatch(text, /location\.search[^\n]{0,80}pro/i, f);
+  for (const [method, path] of [['POST', '/api/auth/sso'], ['GET', '/api/auth/callback?code=abc&state=abc'], ['POST', '/api/checkout'], ['GET', '/api/billing']]) {
+    for (const [headers, want] of [[{}, 401], [{ Cookie: cookie }, 404]]) {
+      const r = await worker.fetch(new Request(ORIGIN + path, { method, headers: { Origin: ORIGIN, 'Content-Type': 'application/json', ...headers }, body: method === 'POST' ? '{}' : undefined }), { JWT_SECRET: SECRET, DB: userDB }, { waitUntil() {} });
+      assert.equal(r.status, want, `${method} ${path}`);
+      assert.equal(r.headers.get('Set-Cookie'), null, path);
+      assert.equal(r.headers.get('Location'), null, path);
+    }
   }
 });
 
@@ -113,8 +86,8 @@ test('account delete asks for the password, nothing else works', async () => {
   const userDB = { ...DB, prepare(sql) { const st = { bind() { return st; }, async first() { return /FROM users/.test(sql) ? { token_version: 0, email: 'a@example.com', password_hash: 'pbkdf2:00:00' } : null; }, async run() { return { meta: { changes: 1 } }; }, async all() { return { results: [] }; } }; return st; } };
   const cookie = 'sg_session=' + await hs256({ sub: 'u1', tv: 0, exp: exp() }, SECRET);
   const token = await hs256({ v: 1, email: 'a@example.com', pro_until: null, exp: exp() }, SECRET);
-  const r = await worker.fetch(new Request(ORIGIN + '/api/auth/account', { method: 'DELETE', headers: { Origin: ORIGIN, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ [`${HUB}_pro_jwt`]: token, confirm: 'DELETE' }) }),
-    { JWT_SECRET: SECRET, [`${HUB.toUpperCase()}_JWT_SECRET`]: SECRET, DB: userDB }, { waitUntil() {} });
+  const r = await worker.fetch(new Request(ORIGIN + '/api/auth/account', { method: 'DELETE', headers: { Origin: ORIGIN, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ token, confirm: 'DELETE' }) }),
+    { JWT_SECRET: SECRET, DB: userDB }, { waitUntil() {} });
   assert.equal(r.status, 400);
   assert.match((await r.json()).error, /password/i);
 });

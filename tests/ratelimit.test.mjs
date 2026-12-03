@@ -17,6 +17,8 @@ function burstDB(state) {
   state.rl ||= [];
   function exec(sql, a) {
     if (/^DELETE FROM rate_limits WHERE expires_at/.test(sql)) { state.rl = state.rl.filter(r => r.exp >= a[0]); return { changes: 0 }; }
+    if (/^DELETE FROM rate_limits WHERE rowid IN/.test(sql)) { const i = state.rl.map(r => r.key).lastIndexOf(a[0]); if (i >= 0) state.rl.splice(i, 1); return { changes: i >= 0 ? 1 : 0 }; }
+    if (/^DELETE FROM rate_limits WHERE substr\(key/.test(sql)) { state.rl = state.rl.filter(r => !r.key.startsWith(a[1])); return { changes: 1 }; }
     if (/^DELETE FROM rate_limits WHERE key/.test(sql)) { state.rl = state.rl.filter(r => r.key !== a[0]); return { changes: 1 }; }
     if (/^INSERT INTO rate_limits/.test(sql)) { state.rl.push({ key: a[0], t: a[1], exp: a[2] }); return { changes: 1 }; }
     if (/^SELECT COUNT\(\*\) as c FROM rate_limits/.test(sql)) return { c: state.rl.filter(r => r.key === a[0] && r.t > a[1]).length };
@@ -57,7 +59,7 @@ const post = (path, body, i) => new Request(ORIGIN + path, {
   headers: { 'Content-Type': 'application/json', Origin: ORIGIN, 'CF-Connecting-IP': `203.0.113.${i}` },
   body: JSON.stringify(body),
 });
-const env = (state) => ({ JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: burstDB(state) });
+const env = (state) => ({ AUTH_MAIL_MIN_MS: '0', JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: burstDB(state) });
 const ctx = { waitUntil() {} };
 
 test('burst: 20 parallel resend-code requests for one address, exactly 1 gets through', async () => {
@@ -68,10 +70,11 @@ test('burst: 20 parallel resend-code requests for one address, exactly 1 gets th
   assert.equal(out.filter(s => s === 429).length, 19);
 });
 
-test('burst: 20 parallel code guesses for one address, exactly 8 checked, 12 refused, no 500', async () => {
+test('burst: 20 parallel code guesses for one address from one network, exactly 8 checked, 12 refused, no 500', async () => {
+  // One network: the per-address cap is counted per address + network.
   const e = env({});
-  const out = await Promise.all(Array.from({ length: 20 }, (_, i) =>
-    worker.fetch(post('/api/auth/verify-code', { email: 'guess@example.com', code: '000000', password: 'whatever-password' }, i), e, ctx).then(r => r.status)));
+  const out = await Promise.all(Array.from({ length: 20 }, () =>
+    worker.fetch(post('/api/auth/verify-code', { email: 'guess@example.com', code: '000000', password: 'whatever-password' }, 7), e, ctx).then(r => r.status)));
   assert.equal(out.filter(s => s === 400).length, 8, `statuses: ${out.join(',')}`);
   assert.equal(out.filter(s => s === 429).length, 12);
   assert.ok(!out.some(s => s >= 500));
@@ -92,14 +95,12 @@ test('reset: one used link kills every other reset link for that user', async ()
   assert.equal(again.status, 400);
 });
 
-test('verify-code: 5 wrong guesses burn the code, junk for unknown addresses costs nothing', async () => {
+test('verify-code: wrong guesses never burn the code, junk for unknown addresses costs nothing', async () => {
   const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join('');
   const state = { user: { id: 'u9', email: 'new@example.com', email_verified: 0, token_version: 0, password_hash: 'pbkdf2:00:00' }, codeHash: await sha('u9:123456') };
   const e = env(state);
   for (let i = 0; i < 3; i++) await worker.fetch(post('/api/auth/verify-code', { email: 'other@example.com', code: '111111', password: 'x-password-1' }, 40 + i), e, ctx);
   assert.equal(state.rl.filter(r => r.key.startsWith('verify-miss')).length, 0, 'unknown address charged a budget');
-  for (let i = 0; i < 4; i++) await worker.fetch(post('/api/auth/verify-code', { email: 'new@example.com', code: '000000', password: 'x-password-1' }, 50 + i), e, ctx);
-  assert.equal(state.burned, undefined, 'burned after only 4 misses');
-  await worker.fetch(post('/api/auth/verify-code', { email: 'new@example.com', code: '000000', password: 'x-password-1' }, 60), e, ctx);
-  assert.equal(state.burned, true, 'code still live after 5 misses');
+  for (let i = 0; i < 8; i++) await worker.fetch(post('/api/auth/verify-code', { email: 'new@example.com', code: '000000', password: 'x-password-1' }, 50 + i), e, ctx);
+  assert.equal(state.burned, undefined, 'wrong guesses burned the live code');
 });

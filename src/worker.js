@@ -5,6 +5,7 @@
 // Auth: PBKDF2 password hashing + HS256 JWT (30-day sessions)
 
 import { reportServerError, alertPayloadFor, stripAlertHeader, markNoAlert } from './lib/alert.js';
+import { hitCount, overLimit, dropNewest, ipKey } from './lib/ratelimit.js';
 import { WATCHLIST_MAX_PER_USER, PER_USER_PER_RUN, DAILY_SEND_MAX, planFairSends, claimDailySends } from './lib/send-budget.js';
 import { emailLayout, emailPara, emailSmall, emailCode, emailButton, emailBigStat, emailLabel, FONT_BODY } from './lib/email-look.js';
 
@@ -18,6 +19,7 @@ const VERIFY_MAIL_DAILY = 150;   // signup + resend-verification codes per UTC d
 const RESET_MAIL_DAILY = 150;    // password reset links per UTC day
 const MAIL_PER_ADDRESS = 3;      // per address per window, for each kind
 const MAIL_PER_ADDRESS_WINDOW = 900; // 15 minutes
+const MAIL_PER_NETWORK_DAY = 10; // mails of each kind one network can cause per day
 
 // Free plan caps. Everyone on a copy is on the free plan, so change these numbers
 // if you want bigger caps on your own copy.
@@ -266,12 +268,12 @@ export default {
       // Logout needs no valid session: it always clears the cookie, so a
       // stale or revoked cookie can still be removed.
       if (p === '/api/auth/logout'        && request.method === 'POST') return logout(cors);
-      if (p === '/api/auth/signup'        && request.method === 'POST') return signup(request, env, cors);
+      if (p === '/api/auth/signup'        && request.method === 'POST') return steady(env, () => signup(request, env, cors));
       if (p === '/api/auth/login'         && request.method === 'POST') return login(request, env, cors);
-      if (p === '/api/auth/reset-request' && request.method === 'POST') return resetRequest(request, env, cors, ctx);
-      if (p === '/api/auth/resend-verification' && request.method === 'POST') return resendVerification(request, env, cors);
+      if (p === '/api/auth/reset-request' && request.method === 'POST') return steady(env, () => resetRequest(request, env, cors, ctx));
+      if (p === '/api/auth/resend-verification' && request.method === 'POST') return steady(env, () => resendVerification(request, env, cors));
       if (p === '/api/auth/reset-confirm' && request.method === 'POST') return resetConfirm(request, env, cors);
-      if (p === '/api/auth/verify-code'   && request.method === 'POST') return verifyCode(request, env, cors);
+      if (p === '/api/auth/verify-code'   && request.method === 'POST') return steady(env, () => verifyCode(request, env, cors));
       // Retired magic-link verify: answers with a page, never verifies (see verifyEmail).
       if (p === '/api/auth/verify-email'  && request.method === 'GET')  return verifyEmail(url, env);
 
@@ -393,18 +395,61 @@ function res(data, status = 200, cors = {}) {
 // Every handler that reads a JSON body goes through here. A malformed body
 // used to escape a bare request.json() as a 500, which also fired the 5xx
 // alert beacon (anyone could trigger an alert by POSTing garbage). Now it is a 400.
-// The body is read as text and capped at 64 KB before parsing: the
-// Content-Length check in handle() can't see a chunked body with no length.
-// A JSON null/array/number reads as null too, so `(await readJson(r)) || {}`
-// never destructures null (that TypeError was a 500 + alert email).
-const MAX_BODY_CHARS = 65536;
+// The body is read as a stream and cut off at 64 KB: the Content-Length check
+// in handle() can't see a chunked body with no length, and reading it whole
+// first would hold any size in memory. A JSON null/array/number reads as null
+// too, so `(await readJson(r)) || {}` never destructures null (that TypeError
+// was a 500 + alert email).
+const MAX_BODY_BYTES = 65536;
 async function readJson(request) {
   let text;
-  try { text = await request.text(); } catch { return null; }
-  if (typeof text !== 'string' || text.length > MAX_BODY_CHARS) return null;
+  try {
+    if (!request.body) return null;
+    const reader = request.body.getReader();
+    const parts = []; let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BODY_BYTES) { try { await reader.cancel(); } catch { /* already closed */ } return null; }
+      parts.push(value);
+    }
+    const all = new Uint8Array(total); let at = 0;
+    for (const part of parts) { all.set(part, at); at += part.byteLength; }
+    text = new TextDecoder().decode(all);
+  } catch { return null; }
   let body;
   try { body = JSON.parse(text); } catch { return null; }
   return body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+}
+
+// ── Same-time answers for routes that may send mail ─────────────────────────
+// Signup, resend, reset and the code check do more work for some addresses
+// than others (a real account gets an email or a code lookup, an unknown one
+// doesn't), and that difference showed in how fast the answer came back. Every
+// answer from those routes now leaves no sooner than MAIL_ROUTE_MS after the
+// request arrived. AUTH_MAIL_MIN_MS overrides the wait, but only inside node's
+// test runner (see testOverride): a Worker var can never shorten it.
+const MAIL_ROUTE_MS = 1200;
+// An env value that lowers a delay or a limit is honored ONLY when the code is
+// running under `node --test` (it sets NODE_TEST_CONTEXT in every test file's
+// process). A deployed Worker has no such marker, so a stray dashboard var or
+// [vars] entry can't switch a protection off. Returns undefined otherwise.
+function testOverride(env, name) {
+  const inTests = !!(globalThis.process && globalThis.process.env && globalThis.process.env.NODE_TEST_CONTEXT);
+  return inTests ? env[name] : undefined;
+}
+async function steady(env, run) {
+  const started = Date.now();
+  const raw = testOverride(env, 'AUTH_MAIL_MIN_MS');
+  const n = Number(raw);
+  const min = raw !== undefined && Number.isFinite(n) ? Math.min(Math.max(n, 0), 5000) : MAIL_ROUTE_MS;
+  let out, err;
+  try { out = await run(); } catch (e) { err = e; }
+  const left = started + min - Date.now();
+  if (left > 0) await new Promise(r => setTimeout(r, left));
+  if (err) throw err;
+  return out;
 }
 
 // Security event log (Workers Logs, [observability] in wrangler.toml). One
@@ -413,7 +458,8 @@ async function readJson(request) {
 // events for one account or one address without holding either.
 async function peppered(env, kind, value) {
   if (!value) return null;
-  return (await sha256Hex(`${env.JWT_SECRET || ''}:${kind}:${value}`)).slice(0, 24);
+  if (!env.JWT_SECRET) throw new Error('JWT_SECRET is not set');
+  return (await sha256Hex(`${env.JWT_SECRET}:${kind}:${value}`)).slice(0, 24);
 }
 async function secLog(env, request, type, { uid = null, email = null } = {}) {
   try {
@@ -460,9 +506,17 @@ async function sendVerificationEmail(userId, email, env) {
   try {
     // One live code per user: clear any prior unused codes first.
     await env.DB.prepare('DELETE FROM email_verification_tokens WHERE user_id=? AND used=0').bind(userId).run();
-    // A fresh code starts with a fresh 5-miss count. The 20-a-day miss ceiling
-    // stays: resetting it here would give unlimited guesses through Resend code.
-    await env.DB.prepare('DELETE FROM rate_limits WHERE key = ?').bind(`verify-miss:${userId}`).run();
+    // A fresh code starts with a fresh 5-miss count on every network. The
+    // daily ceilings stay: resetting them here would give unlimited guesses
+    // through Resend code.
+    const missPrefix = `verify-miss:${userId}|`;
+    await env.DB.prepare('DELETE FROM rate_limits WHERE substr(key, 1, ?) = ?').bind(missPrefix.length, missPrefix).run();
+    // And a fresh 5-miss burn count for the code itself (plus its wrong-password
+    // twin, see verifyCode). The account's 30-a-day try count is NOT reset: a
+    // resend must never buy more guesses. Codes issued per day are capped too
+    // (mayIssueCode), so guesses per day stay bounded at codes x misses.
+    await env.DB.prepare('DELETE FROM rate_limits WHERE key = ?').bind(`verify-miss-code:${userId}`).run();
+    await env.DB.prepare('DELETE FROM rate_limits WHERE key = ?').bind(`verify-miss-nopw:${userId}`).run();
     await env.DB.prepare('INSERT INTO email_verification_tokens (token, user_id, expires_at, used, created_at) VALUES (?, ?, ?, 0, ?)')
       .bind(codeHash, userId, now + 1800, now).run(); // 30-minute window
   } catch (e) {
@@ -499,7 +553,22 @@ async function sendVerificationEmail(userId, email, env) {
   } catch (e) { console.error('sendVerificationEmail threw', e.message); return false; }
 }
 
-const BAD_CODE_MSG = "That code is invalid or expired. Already verified? Log in instead.";
+// Most signup codes one account can be issued in a day, from every route and
+// network together. A resend can't reset it. Past it no code is made and no
+// mail goes out, and the route answers exactly as if one had. Fail-closed: a
+// D1 error issues no code.
+const CODES_ISSUED_PER_DAY = 5;
+async function mayIssueCode(env, userId) {
+  return !(await overLimit(env, `verify-codes-issued:${userId}`, CODES_ISSUED_PER_DAY, 86400));
+}
+
+const BAD_CODE_MSG = "That code is invalid or expired, or the password doesn't match. Already verified? Log in instead.";
+// Most right-password, wrong-code misses one code takes; the last one burns it.
+const VERIFY_MISSES_PER_CODE = 5;
+// Every code check against one account per day, from every network, right or
+// wrong password. Past it, checks are refused until the day rolls over.
+const VERIFY_TRIES_PER_DAY = 30;
+const DUMMY_PW_HASH = 'pbkdf2:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000';
 
 // POST /api/auth/verify-code  body: { email, code, password } — finish email
 // verification with the 6-digit code. Rate-limited (codes are low-entropy) and
@@ -516,8 +585,10 @@ async function verifyCode(request, env, cors) {
   if (typeof password !== 'string' || !password || password.length > 200) {
     return res({ error: 'Enter your password along with the code.' }, 400, cors);
   }
-  // Throttle guesses: 8/min per email + 30/min per IP. 6-digit space + this = safe.
-  const emailLimited = await rateLimit(request, env, 'verify-code', 8, 60, `verify-code:${cleanEmail}`, cors);
+  // Throttle guesses: 8/min per email + network, 30/min per network, plus the wrong-code budget below.
+  // The per-address cap is counted per network, so a stranger hammering this
+  // route with someone else's address can't use up the owner's tries.
+  const emailLimited = await rateLimit(request, env, 'verify-code', 8, 60, `verify-code:${cleanEmail}|${await netKey(env, request)}`, cors);
   if (emailLimited) return emailLimited;
   const ipLimited = await rateLimit(request, env, 'verify-code-ip', 30, 60, null, cors);
   if (ipLimited) return ipLimited;
@@ -527,19 +598,52 @@ async function verifyCode(request, env, cors) {
   // accounts.
   const badCode = () => res({ error: BAD_CODE_MSG }, 400, cors);
   const user = await env.DB.prepare('SELECT id, email, email_verified, newsletter_consent, token_version, password_hash FROM users WHERE email = ?').bind(cleanEmail).first();
-  if (!user) return badCode();
+  // Every answer from here does one PBKDF2 run, so how long it takes never
+  // says whether the address has a pending account.
+  const dummyCheck = () => checkPw(password, DUMMY_PW_HASH).catch(() => false);
+  if (!user) { await dummyCheck(); return badCode(); }
   // Already verified → DON'T issue a session. Minting a token here just because
   // the email is verified would be a password-free login bypass. A session is
   // only issued on a real code match below.
-  if (user.email_verified) return badCode();
-  // Wrong-code budget, charged only on a miss against a real unverified account,
-  // so junk requests naming someone's address can't use it up. 20 misses a day
-  // per account stops slow guessing from many IPs. Over budget answers the same
-  // generic 400, so it reveals nothing about the account.
-  const nowS = Math.floor(Date.now() / 1000);
-  const dayKey = `verify-miss-day:${user.id}`;
-  const misses = await env.DB.prepare('SELECT COUNT(*) as c FROM rate_limits WHERE key = ? AND created_at > ?').bind(dayKey, nowS - 86400).first();
-  if (Number(misses?.c || 0) >= 20) return badCode();
+  if (user.email_verified) { await dummyCheck(); return badCode(); }
+  // Guess budgets, only for a real unverified account, so junk requests
+  // naming an address with no pending signup can't use them up.
+  //   Per network (account + network): 5 tries per 30 minutes, 20 a day.
+  //   Over these, that network is refused, so a stranger guessing at someone
+  //   else's code spends only their own network's tries.
+  //   Per account (every network): 30 tries a day, right or wrong password.
+  //   Over it, every check is refused until the day rolls over. Never handed
+  //   back, and a resent code doesn't reset it. A locked-out owner gets in
+  //   with Forgot password (a used reset link verifies the account).
+  //   Per code: 5 misses with the RIGHT password and a wrong code burn the
+  //   code; Resend code issues a fresh one with a fresh count. A wrong password
+  //   never counts here, so a stranger without the password can't burn it.
+  // All of it is reserved before the code and password are checked (parallel
+  // guesses can't race past it) and fails closed on a D1 error.
+  const net = await netKey(env, request);
+  const netKeys = [[`verify-miss:${user.id}|${net}`, 5, 1800], [`verify-miss-day:${user.id}|${net}`, 20, 86400]];
+  const tryKey = `verify-try:${user.id}`;
+  const budgets = [...netKeys, [tryKey, VERIFY_TRIES_PER_DAY, 86400]];
+  for (let k = 0; k < budgets.length; k++) {
+    if (await overLimit(env, budgets[k][0], budgets[k][1], budgets[k][2])) {
+      for (let j = 0; j < k; j++) await dropNewest(env, budgets[j][0]);
+      await dummyCheck();
+      return badCode();
+    }
+  }
+  const codeKey = `verify-miss-code:${user.id}`;
+  const burnCode = async () => {
+    try { await env.DB.prepare('UPDATE email_verification_tokens SET used=1 WHERE user_id=? AND used=0').bind(user.id).run(); }
+    catch (e) { console.error('verify-code burn failed:', (e && e.message) || e); }
+  };
+  // Right and wrong passwords do the same work from here: one PBKDF2 run, one
+  // counted hit (the burn count for a right password, a twin key that burns
+  // nothing for a wrong one), one code lookup. A wrong code and a wrong
+  // password get the same answer, so the answer never says the code was right.
+  const pwOk = !!user.password_hash && await checkPw(password, user.password_hash).catch(() => false);
+  let missN;
+  try { missN = await hitCount(env, pwOk ? codeKey : `verify-miss-nopw:${user.id}`, 86400); }
+  catch (e) { console.error('verify-code burn count failed (refusing):', (e && e.message) || e); return badCode(); }
   // New codes are stored user-scoped (sha256(userId+':'+code)). Codes emailed
   // before this fix were hashed bare, so accept the legacy hash too during the
   // transition window.
@@ -550,20 +654,18 @@ async function verifyCode(request, env, cors) {
   // collides across users who happen to share a 6-digit code.
   const row = await env.DB.prepare('SELECT token FROM email_verification_tokens WHERE user_id=? AND token IN (?,?) AND used=0 AND expires_at > ?')
     .bind(user.id, codeHash, legacyHash, now).first();
-  if (!row) {
-    await hitCount(env, dayKey, 86400);
-    // 5 misses burn the current code. The real owner just taps Resend code.
-    if ((await hitCount(env, `verify-miss:${user.id}`, 1800)) >= 5) {
-      await env.DB.prepare('UPDATE email_verification_tokens SET used=1 WHERE user_id=? AND used=0').bind(user.id).run();
-    }
+  // Parallel right-password tries past the per-code count never pass, even if
+  // they looked the code up before the burn landed.
+  const overCode = pwOk && missN > VERIFY_MISSES_PER_CODE;
+  if (!row || !pwOk || overCode) {
+    // Right password, wrong code: the 5th such miss burns the code.
+    if (pwOk && missN >= VERIFY_MISSES_PER_CODE) await burnCode();
     return badCode();
   }
-  // The code proves the inbox, the password proves this is whoever set the
-  // row's credentials. Only a real code match reaches this, so it can't be
-  // used to test passwords without the code. No verify, no session on mismatch.
-  if (!user.password_hash || !(await checkPw(password, user.password_hash))) {
-    return res({ error: "That password doesn't match this account." }, 400, cors);
-  }
+  // Both right: hand back the network tries and the burn count (the
+  // account-wide try is kept).
+  for (const [key] of netKeys) await dropNewest(env, key);
+  await dropNewest(env, codeKey);
   // Atomic finish: verify only if the row is still exactly what was just
   // checked (still unverified, same password hash and token_version) AND the
   // matched code is still unused. A signup that swapped the password, or a
@@ -590,49 +692,88 @@ async function verifyEmail(url, env) {
   return new Response(`<!DOCTYPE html><html><head><title>Link expired</title><meta name="viewport" content="width=device-width,initial-scale=1"/><style>body{font-family:-apple-system,sans-serif;background:#1C1719;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px}a{color:#6EDBA8}h1{color:#FF6B57}</style></head><body><div><h1>This link has expired</h1><p>Log in with your email and password and we'll send you a fresh 6-digit code.</p><p><a href="${base}">Go to Subscription Graveyard</a></p></div></body></html>`, { headers: { 'Content-Type': 'text/html;charset=utf-8', 'Cache-Control': 'no-store' } });
 }
 
-// Record THEN count, in one D1 batch (one transaction). Counting first and
-// inserting after let a burst of parallel requests all read "under the cap"
-// before any of them was recorded. Returns the
-// count INCLUDING this hit, so callers block on `> max`.
-async function hitCount(env, key, windowSecs) {
-  const now = Math.floor(Date.now() / 1000);
-  const [, counted] = await env.DB.batch([
-    env.DB.prepare('INSERT INTO rate_limits (key, created_at, expires_at) VALUES (?, ?, ?)').bind(key, now, now + windowSecs),
-    env.DB.prepare('SELECT COUNT(*) as c FROM rate_limits WHERE key = ? AND created_at > ?').bind(key, now - windowSecs),
-  ]);
-  return Number(counted?.results?.[0]?.c ?? 0);
+// hitCount / overLimit / dropNewest live in ./lib/ratelimit.js.
+
+// A caller's network as stored in rate-limit keys: a peppered hash, never the
+// raw address. IPv6 is cut to its /64 first (see ipKey).
+async function netKey(env, request) {
+  return peppered(env, 'ip', ipKey(request));
 }
 
-// A correct password hands back the try it reserved, so only wrong ones count.
-async function returnTry(env, emailLower) {
-  await env.DB.prepare('DELETE FROM rate_limits WHERE rowid IN (SELECT rowid FROM rate_limits WHERE key = ? ORDER BY created_at DESC LIMIT 1)').bind(`failed-login:${emailLower}`).run();
+// Wrong-password lockout, keyed by account AND network: someone guessing at an
+// address locks out their own network only, so the real owner (on another
+// network) still gets in with the right password. Each try is recorded BEFORE
+// the password check, and a right password takes its own try back.
+const LOGIN_TRIES = 5;          // tries per account + network per window
+const LOGIN_WINDOW = 900;       // 15 min
+// Wrong-password tries against ONE account from every network added together.
+// A hard stop well above one network's 5, so a single guesser can't trip it,
+// and guessing spread across many networks stays slow. A password reset
+// clears it (clearPasswordTries), so the owner always has a way back in.
+const LOGIN_ALL_TRIES = 50;
+const LOGIN_ALL_WINDOW = 1800;  // 30 min
+const lockKeyFor = async (env, emailLower, request) => `failed-login:${emailLower}|${await netKey(env, request)}`;
+const allLockKey = (emailLower) => `failed-login-all:${emailLower}`;
+const lockedOut = (cors) => res({ error: 'Too many failed attempts. Try again later, or use Forgot password to get back in now.' }, 429, { ...cors, 'Retry-After': String(LOGIN_WINDOW) });
+// True when this try is over a lockout cap: the per-account + network one or
+// the account-wide one. Call BEFORE checking the password. Used by login only
+// (signed-in routes use signedInTryRefused). Fails closed on
+// a D1 error (overLimit's default).
+async function passwordTryRefused(env, emailLower, request) {
+  const netK = await lockKeyFor(env, emailLower, request);
+  if (await overLimit(env, netK, LOGIN_TRIES, LOGIN_WINDOW)) return true;
+  if (await overLimit(env, allLockKey(emailLower), LOGIN_ALL_TRIES, LOGIN_ALL_WINDOW)) {
+    await dropNewest(env, netK);
+    return true;
+  }
+  return false;
 }
-// Password re-checks inside the app (change password, delete account) share the
-// login lockout, so a stolen session can't be used to guess the password.
-async function recheckPassword(env, emailLower, password, hash) {
-  if ((await hitCount(env, `failed-login:${emailLower}`, LOGIN_WINDOW)) > LOGIN_TRIES) return false;
-  if (!hash || !(await checkPw(password, hash))) return false;
-  await returnTry(env, emailLower);
-  return true;
+// A right password hands its try back to both counts.
+async function passwordTryOk(env, emailLower, request) {
+  await dropNewest(env, await lockKeyFor(env, emailLower, request));
+  await dropNewest(env, allLockKey(emailLower));
 }
-
-// Account lockout: 5 wrong passwords per email per 15 min. Each try is reserved
-// BEFORE the password check, and a correct password hands back only its own
-// reservation, so only wrong tries count.
-const LOGIN_TRIES = 5;
-const LOGIN_WINDOW = 900;
+// Signed-in change-password and delete-account already need a valid session,
+// so they skip the account-wide login count (a stranger filling it must not
+// stop the owner from changing a password). They get their own cap instead:
+// 5 wrong current passwords per user + network per 15 minutes, fail closed.
+const signedInKeyFor = async (env, uid, request) => `pw-confirm:${uid}|${await netKey(env, request)}`;
+async function signedInTryRefused(env, uid, request) {
+  return overLimit(env, await signedInKeyFor(env, uid, request), LOGIN_TRIES, LOGIN_WINDOW);
+}
+async function signedInTryOk(env, uid, request) {
+  await dropNewest(env, await signedInKeyFor(env, uid, request));
+}
+// Every wrong-password count for one account, from every network.
+async function clearPasswordTries(env, emailLower) {
+  try {
+    const prefix = 'failed-login:' + emailLower + '|';
+    await env.DB.prepare('DELETE FROM rate_limits WHERE substr(key, 1, ?) = ? OR key = ?')
+      .bind(prefix.length, prefix, 'failed-login-all:' + emailLower).run();
+  } catch (e) { console.error('lock clear failed:', (e && e.message) || e); }
+}
 
 // Called only when an email is about to go to a real account, so junk requests
 // for an unknown address never touch anyone's budget. Charges the per-address
 // cap (record-then-count, one batch), then the daily ceiling (one atomic
 // upsert). False = skip the send. The caller answers exactly as if it had
 // sent, so a cap never reveals an account.
-async function mayMail(env, kind, emailLower, max) {
-  if ((await hitCount(env, `${kind}-email:${emailLower}`, MAIL_PER_ADDRESS_WINDOW)) > MAIL_PER_ADDRESS) {
+async function mayMail(env, kind, emailLower, max, request) {
+  // One network can cause at most MAIL_PER_NETWORK_DAY mails of each kind a
+  // day, so a single sender naming many addresses can't spend the app's whole
+  // daily ceiling and leave real signups and resets with no mail.
+  const netDay = `${kind}-mail-net:${await netKey(env, request)}`;
+  if (await overLimit(env, netDay, MAIL_PER_NETWORK_DAY, 86400, { failOpen: true })) {
+    console.log(JSON.stringify({ evt: 'mail_skipped', kind, reason: 'per_network_day' }));
+    return false;
+  }
+  if (await overLimit(env, `${kind}-email:${emailLower}`, MAIL_PER_ADDRESS, MAIL_PER_ADDRESS_WINDOW, { failOpen: true })) {
+    await dropNewest(env, netDay);
     console.log(JSON.stringify({ evt: 'mail_skipped', kind, reason: 'per_address_cap' }));
     return false;
   }
   if (!(await withinMailCeiling(env, kind, max))) {
+    await dropNewest(env, netDay);
     console.log(JSON.stringify({ evt: 'mail_skipped', kind, reason: 'daily_ceiling' }));
     return false;
   }
@@ -660,14 +801,14 @@ async function withinMailCeiling(env, kind, max) {
   }
 }
 
-// Per-IP keys store a peppered hash of the address, never the raw IP. The
-// swap resets in-flight per-IP counters once (old raw-IP rows expire on their
-// own within 15 minutes); per-account keys are unchanged.
+// One cap, keyed by `customKey` or by `prefix` + the caller's network (hashed,
+// IPv6 cut to its /64). Returns null when the request may go on, or the 429.
 async function rateLimit(request, env, prefix, maxAttempts, windowSecs, customKey, cors = {}) {
-  const key = customKey || `${prefix}:ip:${await peppered(env, 'ip', request.headers.get('CF-Connecting-IP') || 'unknown')}`;
+  const key = customKey || `${prefix}:ip:${await netKey(env, request)}`;
   const now = Math.floor(Date.now() / 1000);
   await env.DB.prepare('DELETE FROM rate_limits WHERE expires_at < ?').bind(now).run();
-  if ((await hitCount(env, key, windowSecs)) > maxAttempts) {
+  // A refused hit is taken back out, so hammering a capped route can't keep it capped forever.
+  if (await overLimit(env, key, maxAttempts, windowSecs)) {
     return res({ error: 'Too many attempts. Please try again later.' }, 429, cors);
   }
   return null;
@@ -792,10 +933,10 @@ async function signup(request, env, cors) {
       // is still holding (their password would stop matching).
       const hash = await hashPw(password);
       let sent = true;
-      if (await mayMail(env, 'verify', emailLower, VERIFY_MAIL_DAILY)) {
+      if (await mayMail(env, 'verify', emailLower, VERIFY_MAIL_DAILY, request) && await mayIssueCode(env, existing.id)) {
         sent = await sendVerificationEmail(existing.id, emailLower, env);
         if (sent) {
-          await env.DB.prepare('UPDATE users SET password_hash=?, token_version=COALESCE(token_version,0)+1 WHERE id=? AND email_verified=0').bind(hash, existing.id).run();
+          await env.DB.prepare('UPDATE users SET password_hash=?, has_password=1, token_version=COALESCE(token_version,0)+1 WHERE id=? AND email_verified=0').bind(hash, existing.id).run();
         }
       }
       return res({ ok: true, awaiting_verification: true, email: emailLower, email_sent: sent, message: 'Check your inbox to verify your email before logging in.' }, 200, cors);
@@ -813,7 +954,7 @@ async function signup(request, env, cors) {
     'INSERT INTO users (id,email,password_hash,newsletter_consent,newsletter_consent_at,currency,created_at) VALUES (?,?,?,?,?,?,?)'
   ).bind(id, emailLower, hash, newsletter_consent ? 1 : 0, newsletter_consent ? now : null, 'USD', now).run();
 
-  const emailSent = (await mayMail(env, 'verify', emailLower, VERIFY_MAIL_DAILY))
+  const emailSent = (await mayMail(env, 'verify', emailLower, VERIFY_MAIL_DAILY, request) && await mayIssueCode(env, id))
     ? await sendVerificationEmail(id, emailLower, env) : true;
   // Optional operator ping on each signup (SIGNUP_WEBHOOK_URL). Off when unset.
   await notifySignup(env, 'subscription-graveyard', emailLower, newsletter_consent === true);
@@ -836,7 +977,7 @@ async function resendVerification(request, env, cors) {
   let emailSent = true;
   // Shares the 'verify' per-address count and daily ceiling with signup. A
   // capped send is skipped and still reads as sent.
-  if (user && !user.email_verified && await mayMail(env, 'verify', emailLower, VERIFY_MAIL_DAILY)) {
+  if (user && !user.email_verified && await mayMail(env, 'verify', emailLower, VERIFY_MAIL_DAILY, request) && await mayIssueCode(env, user.id)) {
     emailSent = await sendVerificationEmail(user.id, emailLower, env);
   }
   return res({ ok: true, email_sent: emailSent, message: 'If that account exists and needs verification, an email has been sent.' }, 200, cors);
@@ -874,12 +1015,13 @@ async function login(request, env, cors) {
     return res({ error: 'Invalid email or password' }, 401, cors);
   }
   const DUMMY_HASH = 'pbkdf2:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000';
-  // Account lockout: 5 tries per email in 15 min, reserved before the password
-  // check so parallel guesses can't slip past. Generic error to not leak lockout state.
-  if ((await hitCount(env, `failed-login:${emailLower}`, LOGIN_WINDOW)) > LOGIN_TRIES) {
-    await checkPw(password, DUMMY_HASH);
+  // Wrong-password lockout (see passwordTryRefused): per account + network,
+  // plus a higher cap across all networks. The try is recorded before the
+  // password check, so parallel guesses can't race past it. It is keyed by the
+  // address typed, whether or not an account exists, so it reveals nothing.
+  if (await passwordTryRefused(env, emailLower, request)) {
     await secLog(env, request, 'login_fail', { email: emailLower });
-    return res({ error: 'Invalid email or password' }, 401, cors);
+    return lockedOut(cors);
   }
   // Explicit column list, not SELECT *: the login path is the last place a
   // future sensitive column should be able to ride along by accident. These
@@ -896,7 +1038,7 @@ async function login(request, env, cors) {
   }
   // A correct password gives back only its own reserved try. Wrong tries keep
   // counting, so the owner logging in never resets someone else's guessing budget.
-  await returnTry(env, emailLower);
+  await passwordTryOk(env, emailLower, request);
   if (!user.email_verified) {
     return res({ error: 'Please verify your email before logging in.', code: 'email_not_verified', email: user.email }, 403, cors);
   }
@@ -914,7 +1056,7 @@ async function resetRequest(request, env, cors, ctx) {
   if (!user) return res({ success: true }, 200, cors);
   // Per-address cap (3 per 15 min) and daily ceiling, charged only for a real
   // send. Every outcome is the same generic success, so none reveals an account.
-  if (!(await mayMail(env, 'reset', emailLower, RESET_MAIL_DAILY))) return res({ success: true }, 200, cors);
+  if (!(await mayMail(env, 'reset', emailLower, RESET_MAIL_DAILY, request))) return res({ success: true }, 200, cors);
 
   // Store the SHA-256 of the token at rest; mail the raw token.
   const rawToken = [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -980,10 +1122,13 @@ async function resetConfirm(request, env, cors) {
   if (!claim?.meta?.changes) return res({ error: 'Invalid or expired reset link' }, 400, cors);
   await env.DB.batch([
     // Opening the emailed link proved the inbox, so the account is verified too.
-    env.DB.prepare('UPDATE users SET password_hash=?, token_version=COALESCE(token_version,0)+1, email_verified=1, verified_at=COALESCE(verified_at, ?) WHERE id=?').bind(hash, new Date().toISOString(), rt.user_id),
+    env.DB.prepare('UPDATE users SET password_hash=?, has_password=1, token_version=COALESCE(token_version,0)+1, email_verified=1, verified_at=COALESCE(verified_at, ?) WHERE id=?').bind(hash, new Date().toISOString(), rt.user_id),
     env.DB.prepare('UPDATE reset_tokens SET used=1 WHERE user_id=?').bind(rt.user_id),
   ]);
   const user = await env.DB.prepare('SELECT id,email,newsletter_consent,token_version FROM users WHERE id=?').bind(rt.user_id).first();
+  if (!user) return res({ error: 'Invalid or expired reset link' }, 400, cors);
+  // The owner proved the inbox, so earlier wrong-password counts are cleared.
+  await clearPasswordTries(env, String(user.email).toLowerCase());
   await secLog(env, request, 'password_reset', { uid: rt.user_id });
   const jwt = await mintSession(user.id, user.token_version, env);
   return resWithSession({ user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, jwt, cors);
@@ -1047,12 +1192,16 @@ async function changePassword(uid, request, env, cors) {
     return res({ error: 'New password must be 10-200 characters.' }, 400, cors);
   }
   const user = await env.DB.prepare('SELECT email, password_hash FROM users WHERE id=?').bind(uid).first();
-  if (!user || !(await recheckPassword(env, String(user.email).toLowerCase(), current_password, user.password_hash))) {
+  if (!user) return res({ error: 'Current password is incorrect' }, 401, cors);
+  // Its own per-user + network cap, so a stolen session can't be used to guess the password.
+  if (await signedInTryRefused(env, uid, request)) return lockedOut(cors);
+  if (!user.password_hash || !(await checkPw(current_password, user.password_hash).catch(() => false))) {
     return res({ error: 'Current password is incorrect' }, 401, cors);
   }
+  await signedInTryOk(env, uid, request);
   // A password change also kills any reset link still sitting in an inbox.
   await env.DB.batch([
-    env.DB.prepare('UPDATE users SET password_hash=?, token_version=COALESCE(token_version,0)+1 WHERE id=?').bind(await hashPw(password), uid),
+    env.DB.prepare('UPDATE users SET password_hash=?, has_password=1, token_version=COALESCE(token_version,0)+1 WHERE id=?').bind(await hashPw(password), uid),
     env.DB.prepare('UPDATE reset_tokens SET used=1 WHERE user_id=?').bind(uid),
   ]);
   await secLog(env, request, 'password_change', { uid });
@@ -1063,7 +1212,7 @@ async function changePassword(uid, request, env, cors) {
   return resWithSession({ success: true }, token, cors);
 }
 
-// Account delete needs a fresh proof, so a stolen session alone can't wipe data.
+// Account delete needs a fresh proof, so a stolen JWT alone can't wipe data.
 // The proof is the account's current password.
 async function deleteAccount(uid, request, env, cors) {
   const body = await readJson(request);
@@ -1074,17 +1223,24 @@ async function deleteAccount(uid, request, env, cors) {
   if (!current_password || typeof current_password !== 'string' || current_password.length > 200) {
     return res({ error: 'Current password required to delete account' }, 400, cors);
   }
-  const ok = await recheckPassword(env, String(user.email).toLowerCase(), current_password, user.password_hash);
+  // Its own per-user + network cap, so a stolen session can't be used to guess the password.
+  if (await signedInTryRefused(env, uid, request)) return lockedOut(cors);
+  const ok = !!user.password_hash && await checkPw(current_password, user.password_hash).catch(() => false);
   if (!ok) return res({ error: 'Current password is incorrect' }, 401, cors);
+  await signedInTryOk(env, uid, request);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM renewal_watchlist WHERE user_id=?').bind(uid),
     env.DB.prepare('DELETE FROM death_row WHERE user_id=?').bind(uid),
     env.DB.prepare('DELETE FROM subscriptions WHERE user_id=?').bind(uid),
     env.DB.prepare('DELETE FROM reset_tokens WHERE user_id=?').bind(uid),
     env.DB.prepare('DELETE FROM email_verification_tokens WHERE user_id=?').bind(uid),
-    env.DB.prepare("DELETE FROM rate_limits WHERE key = ?").bind(`failed-login:${user.email}`),
     env.DB.prepare('DELETE FROM users WHERE id=?').bind(uid),
   ]);
+  await clearPasswordTries(env, String(user.email).toLowerCase());
+  try {
+    const pre = `pw-confirm:${uid}|`;
+    await env.DB.prepare('DELETE FROM rate_limits WHERE substr(key, 1, ?) = ?').bind(pre.length, pre).run();
+  } catch (e) { console.error('pw-confirm clear failed:', (e && e.message) || e); }
   await secLog(env, request, 'account_delete', { uid });
   const out = res({ success: true }, 200, cors);
   out.headers.append('Set-Cookie', clearSessionCookie());
@@ -1118,6 +1274,17 @@ async function getSubs(uid, env, cors) {
   return res(r.results || [], 200, cors);
 }
 
+// Per-account ceilings, Pro included, so one account can't fill the database.
+// Free accounts stop at FREE_LIMIT in each list (the upgrade answer).
+const FREE_LIMIT = 5;
+const MAX_BURIALS = 2000;
+const MAX_DEATH_ROW = 500;
+const burialsFull = (cors) => res({ error: `Your graveyard holds up to ${MAX_BURIALS.toLocaleString('en-US')} subscriptions. Delete an old one to bury another.` }, 400, cors);
+const proRequired = (feature, cors) => res({
+  error: 'Pro required',
+  feature,
+}, 402, cors);
+
 async function addSub(uid, request, env, cors) {
   if (!hasProAccess()) {
     const count = await env.DB.prepare('SELECT COUNT(*) as n FROM subscriptions WHERE user_id=?').bind(uid).first();
@@ -1150,9 +1317,14 @@ async function addSub(uid, request, env, cors) {
   }
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  await env.DB.prepare(
-    'INSERT INTO subscriptions (id,user_id,name,monthly_cost,category,cancelled_date,started_date,cancel_reason,created_at) VALUES (?,?,?,?,?,?,?,?,?)'
-  ).bind(id, uid, name, monthly_cost, category, cancelled_date, started_date || null, cancel_reason || null, now).run();
+  // Count and insert in one statement, so parallel requests can't pass the
+  // free 5 or the per-account ceiling.
+  const isPro = hasProAccess();
+  const added = await env.DB.prepare(
+    `INSERT INTO subscriptions (id,user_id,name,monthly_cost,category,cancelled_date,started_date,cancel_reason,created_at)
+     SELECT ?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM subscriptions WHERE user_id=?) < ?`
+  ).bind(id, uid, name, monthly_cost, category, cancelled_date, started_date || null, cancel_reason || null, now, uid, isPro ? MAX_BURIALS : FREE_LIMIT).run();
+  if ((added?.meta?.changes ?? 0) !== 1) return isPro ? burialsFull(cors) : proRequired('unlimited-burials', cors);
   return res({ id, name, monthly_cost, category, cancelled_date, started_date, cancel_reason, created_at: now }, 200, cors);
 }
 
@@ -1218,9 +1390,17 @@ async function addDeathRow(uid, request, env, cors) {
   if (notes && (typeof notes !== 'string' || notes.length > 2000)) return res({ error: 'notes too long' }, 400, cors);
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  await env.DB.prepare(
-    'INSERT INTO death_row (id,user_id,name,monthly_cost,category,notes,created_at) VALUES (?,?,?,?,?,?,?)'
-  ).bind(id, uid, name, monthly_cost, category, notes || null, now).run();
+  // Count and insert in one statement (see addSub).
+  const isPro = hasProAccess();
+  const added = await env.DB.prepare(
+    `INSERT INTO death_row (id,user_id,name,monthly_cost,category,notes,created_at)
+     SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM death_row WHERE user_id=?) < ?`
+  ).bind(id, uid, name, monthly_cost, category, notes || null, now, uid, isPro ? MAX_DEATH_ROW : FREE_LIMIT).run();
+  if ((added?.meta?.changes ?? 0) !== 1) {
+    return isPro
+      ? res({ error: `Death Row holds up to ${MAX_DEATH_ROW} subscriptions. Execute or pardon one to add another.` }, 400, cors)
+      : proRequired('unlimited-death-row', cors);
+  }
   return res({ id, name, monthly_cost, category, notes, created_at: now }, 200, cors);
 }
 
@@ -1255,12 +1435,17 @@ async function executeDeathRow(uid, drId, request, env, cors) {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  await env.DB.batch([
+  // Count and insert in one statement, and only remove the Death Row item when
+  // the burial really went in (one transaction).
+  const isPro = hasProAccess();
+  const [added] = await env.DB.batch([
     env.DB.prepare(
-      'INSERT INTO subscriptions (id,user_id,name,monthly_cost,category,cancelled_date,cancel_reason,created_at) VALUES (?,?,?,?,?,?,?,?)'
-    ).bind(id, uid, item.name, item.monthly_cost, item.category, cancelled_date || now.slice(0, 10), cancel_reason || item.notes || null, now),
-    env.DB.prepare('DELETE FROM death_row WHERE id=? AND user_id=?').bind(drId, uid),
+      `INSERT INTO subscriptions (id,user_id,name,monthly_cost,category,cancelled_date,cancel_reason,created_at)
+       SELECT ?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM subscriptions WHERE user_id=?) < ?`
+    ).bind(id, uid, item.name, item.monthly_cost, item.category, cancelled_date || now.slice(0, 10), cancel_reason || item.notes || null, now, uid, isPro ? MAX_BURIALS : FREE_LIMIT),
+    env.DB.prepare('DELETE FROM death_row WHERE id=? AND user_id=? AND EXISTS (SELECT 1 FROM subscriptions WHERE id=? AND user_id=?)').bind(drId, uid, id, uid),
   ]);
+  if ((added?.meta?.changes ?? 0) !== 1) return isPro ? burialsFull(cors) : proRequired('unlimited-burials', cors);
 
   return res({ id, name: item.name, monthly_cost: item.monthly_cost, category: item.category, cancelled_date: cancelled_date || now.slice(0, 10), created_at: now }, 200, cors);
 }
@@ -1325,9 +1510,15 @@ async function addWatchlist(uid, request, env, cors) {
   }
   const id = crypto.randomUUID();
   const created_at = new Date().toISOString();
-  await env.DB.prepare(
-    'INSERT INTO renewal_watchlist (id, user_id, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url, notes, billing_cycle, reminder_mode, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
-  ).bind(id, uid, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url || null, notes, billing_cycle, reminder_mode, created_at).run();
+  // The count above gives the friendly answer; the insert re-checks it in the
+  // same statement so parallel requests can't pass the cap.
+  const added = await env.DB.prepare(
+    `INSERT INTO renewal_watchlist (id, user_id, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url, notes, billing_cycle, reminder_mode, created_at)
+     SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM renewal_watchlist WHERE user_id=?) < ?`
+  ).bind(id, uid, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url || null, notes, billing_cycle, reminder_mode, created_at, uid, WATCHLIST_MAX_PER_USER).run();
+  if ((added?.meta?.changes ?? 0) !== 1) {
+    return res({ error: `Your watchlist is full. It holds up to ${WATCHLIST_MAX_PER_USER} subscriptions, so remove one you're not watching anymore to add this one.` }, 409, cors);
+  }
   return res({ id, name, monthly_cost, category, next_renewal_date, warning_days, cancel_url, notes, billing_cycle, reminder_mode, created_at }, 200, cors);
 }
 

@@ -5,10 +5,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.js';
+import { withAuthHits } from './_auth-hits.mjs';
 import { planFairSends, claimDailySends, WATCHLIST_MAX_PER_USER, DAILY_SEND_MAX } from '../src/lib/send-budget.js';
 
 // Tiny D1 stand-in: every statement goes through `handler(sql, args, kind)`.
-function fakeDB(handler) {
+// auth-kit counters (table auth_hits) need their own little store in a fake D1.
+const fakeDB = (...a) => withAuthHits(fakeDBRaw(...a));
+function fakeDBRaw(handler) {
   const log = [];
   return {
     log,

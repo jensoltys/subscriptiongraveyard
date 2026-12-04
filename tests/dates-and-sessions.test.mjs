@@ -12,6 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.js';
+import { withAuthHits } from './_auth-hits.mjs';
 
 const ORIGIN = 'https://subscriptiongraveyard.app';
 const SECRET = 'test-secret-test-secret-test-secret-1234';
@@ -31,7 +32,7 @@ const session = (tv = 0) => hs256({ sub: 'u1', tv, exp: exp() }, SECRET);
 function makeEnv({ user, over = {}, extra = {} } = {}) {
   const u = user === undefined ? { id: 'u1', email: 'a@example.com', password_hash: 'pbkdf2:00:00', email_verified: 1, token_version: 0, newsletter_consent: 0, currency: 'USD', timezone: null } : user;
   const log = [];
-  const DB = {
+  const DB = withAuthHits({
     prepare(sql) {
       let args = [];
       const st = {
@@ -62,7 +63,7 @@ function makeEnv({ user, over = {}, extra = {} } = {}) {
       }
       return out;
     },
-  };
+  });
   return { AUTH_MAIL_MIN_MS: '0', JWT_SECRET: SECRET, DB, log, ...extra };
 }
 const writes = (env, re) => env.log.filter((l) => l.op === 'run' && re.test(l.sql));
@@ -212,9 +213,13 @@ test('reset-confirm: a used reset link also marks the account verified', async (
   const env = makeEnv({ user: { ...UNVERIFIED, id: 'u1', email: 'a@example.com' }, over: { first: (sql) => (/FROM reset_tokens WHERE token=\? AND used=0/.test(sql) ? { token: 'h', user_id: 'u1', expires_at: future, used: 0 } : undefined) } });
   const r = await call(env, '/api/auth/reset-confirm', { method: 'POST', body: { token: 'a'.repeat(64), password: 'brand-new-pass-77' } });
   assert.equal(r.status, 200);
-  const upd = writes(env, /UPDATE users SET password_hash=\?, has_password=1, token_version=COALESCE\(token_version,0\)\+1, email_verified=1, verified_at=COALESCE\(verified_at, \?\) WHERE id=\?/);
+  const upd = writes(env, /UPDATE users SET password_hash=\?, has_password=1, email_verified=1, verified_at=COALESCE\(verified_at, \?\) WHERE id=\?/);
   assert.equal(upd.length, 1);
   assert.equal(upd[0].args[2], 'u1');
+  // The token_version bump (auth-kit tokenVersionBumpStmt) rides in the same batch.
+  const bump = writes(env, /UPDATE users SET token_version = COALESCE\(token_version, 0\) \+ 1 WHERE id = \?/);
+  assert.equal(bump.length, 1);
+  assert.equal(bump[0].args[0], 'u1');
 });
 
 test('every API answer is nosniff and never cached', async () => {

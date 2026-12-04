@@ -90,7 +90,7 @@ Use `npm run deploy`, not `npx wrangler deploy`. Only the npm script runs the se
 
 **Renewal Alerts are Pro-only.** Pro is part of the hosted version, so on a copy they stay locked for everyone and the daily job sends no renewal emails. Raising the free plan limits doesn't change that. The one function that decides who has Pro is `hasProAccess` in `src/worker.js`.
 
-**Free plan limits** are `FREE_BURIALS` and `FREE_LAST_RITES` near the top of `src/worker.js`. Both start at 5. Change them however you like on your own copy, then deploy again. A very large number works as no cap. They cover burials and Last Rites only. When someone hits a cap on a copy, they see the same note as Go Pro: Pro is part of the hosted version.
+**Free plan limits** are `FREE_BURIALS` and `FREE_LAST_RITES` near the top of `src/worker.js`. Both start at 5. Change them however you like on your own copy, then deploy again. A very large number works as no cap. They cover burials and Last Rites only. The pages still say 5 in a few spots (the Free and Pro help text in `public/index.html` and `public/guide.html`), so change those words to match. When someone hits a cap on a copy, they see the same note as Go Pro: Pro is part of the hosted version.
 
 ### Before you run it publicly
 
@@ -114,7 +114,7 @@ Your copy is built from the same source as subscriptiongraveyard.app, with the h
 - [ ] **Use a long random `JWT_SECRET`.** The app won't log anyone in without one of 32+ characters. `openssl rand -hex 32` makes a good one.
 - [ ] **Set up email before going live** (`RESEND_API_KEY` and `FROM_EMAIL`). Never set `DEV_LOG_CODES` on a live site.
 - [ ] **Keep secrets out of git.** Store them with `npx wrangler secret put`, never in `wrangler.toml`. `.dev.vars` is already ignored.
-- [ ] **Stay updated.** Security fixes made on subscriptiongraveyard.app get copied here. Click **Watch** at the top of this page to hear about them, then pull and redeploy.
+- [ ] **Stay updated.** Security fixes made on subscriptiongraveyard.app get copied here. Click **Watch** at the top of this page to hear about them. To update, pull, then run `npx wrangler d1 migrations apply subscription-graveyard --remote` before `npm run deploy`. An update can add a table (the December 2026 sign-in update adds `auth_hits`). Without it sign up, log in and saving are all refused, and the error reads "Too many tries".
 
 Found a security problem? See [SECURITY.md](SECURITY.md).
 

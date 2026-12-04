@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 the Subscription Graveyard authors. See LICENSE.
-// Sliding-window limits on the D1 rate_limits table (same shape as
-// emergency-fund-aquarium's lib/ratelimit.js, ported 2026-11-27).
+// Sliding-window limits on the D1 rate_limits table.
 //
 // hitCount records this hit THEN counts, in one D1 batch (a single
 // transaction). Counting first and inserting after let a burst of parallel
@@ -45,14 +44,5 @@ export async function dropNewest(env, key) {
   }
 }
 
-// A caller's network, for rate-limit keys: an IPv4 address as is, an IPv6
-// address cut to its /64 (one home or phone network), so hopping between
-// addresses inside one network doesn't hand out a fresh allowance each time.
-export function ipKey(request) {
-  const ip = (request.headers.get('CF-Connecting-IP') || 'unknown').toLowerCase();
-  if (!ip.includes(':')) return ip;
-  const [head, tail = ''] = ip.split('::');
-  const h = head ? head.split(':') : [], t = tail ? tail.split(':') : [];
-  const groups = ip.includes('::') ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h;
-  return groups.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
-}
+// The caller's network key (peppered hash, IPv6 cut to its /64) comes from
+// auth-kit's netKey.

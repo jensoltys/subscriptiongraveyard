@@ -67,3 +67,13 @@ CREATE INDEX IF NOT EXISTS idx_reset_tokens_user ON reset_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_email_verification_user ON email_verification_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_rate_limits_key ON rate_limits(key, created_at);
 CREATE INDEX IF NOT EXISTS idx_rate_limits_expires ON rate_limits(expires_at);
+
+-- auth-kit counting table (migration 0007_auth_kit.sql): login
+-- lockout, signed-in password confirm and per-route caps. Keys are peppered
+-- hashes, never a raw email or IP.
+CREATE TABLE IF NOT EXISTS auth_hits (
+  key TEXT NOT NULL,
+  ts  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS auth_hits_key_ts ON auth_hits (key, ts);
+CREATE INDEX IF NOT EXISTS auth_hits_ts ON auth_hits (ts);

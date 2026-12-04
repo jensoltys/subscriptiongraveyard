@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.js';
+import { withAuthHits } from './_auth-hits.mjs';
 
 const ORIGIN = 'https://subscriptiongraveyard.app';
 let ipN = 0;
@@ -31,7 +32,9 @@ async function hashPw(pw) {
 }
 
 // Small in-memory D1 stand-in covering only the statements these routes run.
-function memDB(state) {
+// auth-kit counters (table auth_hits) need their own little store in a fake D1.
+const memDB = (...a) => withAuthHits(memDBRaw(...a));
+function memDBRaw(state) {
   const log = [];
   return {
     log,
@@ -57,6 +60,7 @@ function exec(sql, a, st) {
   if (/INSERT INTO rate_limits/.test(sql)) { st.rl.push({ key: a[0], t: a[1] }); return null; }
   if (/INSERT INTO daily_send_counts/.test(sql)) { st.daily[a[0]] = (st.daily[a[0]] || 0) + 1; return { count: st.daily[a[0]] }; }
   if (/FROM users WHERE email/.test(sql)) return st.user && st.user.email === a[0] ? st.user : null;
+  if (/FROM users WHERE id/.test(sql)) return st.user && st.user.id === a[0] ? st.user : null;
   if (/^SELECT token FROM email_verification_tokens/.test(sql)) return st.codeHash && a.includes(st.codeHash) ? { token: st.codeHash } : null;
   if (/UPDATE users SET email_verified/.test(sql)) {
     // Mirrors the conditional WHERE: still unverified + same hash + same tv.

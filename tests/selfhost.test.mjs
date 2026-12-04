@@ -9,7 +9,7 @@ import worker from '../src/worker.js';
 
 const SECRET = 'test-secret-test-secret-test-secret-1234';
 const ORIGIN = 'https://copy.example.com';
-const DB = { prepare() { const st = { bind() { return st; }, async first() { return null; }, async run() { return { meta: {} }; }, async all() { return { results: [] }; } }; return st; }, async batch(s) { return s.map(() => ({ results: [] })); } };
+const DB = { prepare() { const st = { bind() { return st; }, async first() { return null; }, async run() { return { meta: {} }; }, async all() { return { results: [] }; } }; return st; }, async batch(s) { return s.map(() => ({ results: [{ n: 1, c: 1 }], meta: { changes: 1 } })); } };  // one hit counted (auth-kit reads n)
 const get = (env, headers = {}) => worker.fetch(new Request(ORIGIN + '/api/pro-status', { headers }), { JWT_SECRET: SECRET, DB, ...env }, { waitUntil() {} }).then(r => r.json());
 const b64 = (s) => Buffer.from(s).toString('base64url');
 async function hs256(payload, secret) {
@@ -121,4 +121,16 @@ test('pages get this site address in og:url, og:image and the canonical link', a
   const real = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   assert.match(real, /<meta property="og:url" content="\/"/);
   assert.doesNotMatch(real, /subscriptiongraveyard\.app\/og\.png/);
+});
+
+test('free plan caps: one pair of numbers drives the server and the page', async () => {
+  const d = await get({});
+  assert.equal(d.free_burials, 5);
+  assert.equal(d.free_last_rites, 5);
+  const src = readFileSync(new URL('../src/worker.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /FREE_LIMIT/);
+  assert.equal((src.match(/: FREE_BURIALS\)/g) || []).length, 2);
+  assert.equal((src.match(/: FREE_LAST_RITES\)/g) || []).length, 1);
+  const js = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(js, /subs\.length>=5|5-subs\.length|Pro removes the cap\.'\)/);
 });

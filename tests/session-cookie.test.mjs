@@ -9,6 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.js';
+import { withAuthHits } from './_auth-hits.mjs';
 
 const ORIGIN = 'https://subscriptiongraveyard.app';
 const SECRET = 'test-secret-test-secret-test-secret-1234';
@@ -31,7 +32,7 @@ async function pbkdf2(pw) {
 // One verified user, token_version 0. Everything else answers empty.
 async function makeEnv() {
   const user = { id: 'u1', email: 'a@example.com', password_hash: await pbkdf2(PW), email_verified: 1, token_version: 0, newsletter_consent: 0, currency: 'USD', timezone: null };
-  const DB = {
+  const DB = withAuthHits({
     prepare(sql) {
       let args = [];
       const stmt = {
@@ -47,7 +48,7 @@ async function makeEnv() {
       return stmt;
     },
     async batch(stmts) { return Promise.all(stmts.map(s => s.run())); },
-  };
+  });
   return { JWT_SECRET: SECRET, DB, user };
 }
 

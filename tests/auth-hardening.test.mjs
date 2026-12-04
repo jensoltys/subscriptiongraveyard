@@ -7,8 +7,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.js';
+import { withAuthHits } from './_auth-hits.mjs';
 
-function fakeDB(handler) {
+// auth-kit counters (table auth_hits) need their own little store in a fake D1.
+const fakeDB = (...a) => withAuthHits(fakeDBRaw(...a));
+function fakeDBRaw(handler) {
   const log = [];
   return {
     log,
@@ -82,9 +85,10 @@ test('a JSON null / array / oversized body is a 4xx, never a 500', async () => {
 test('per-IP rate-limit rows never store the raw IP', async () => {
   const env = { AUTH_MAIL_MIN_MS: '0', JWT_SECRET: 'test-secret-test-secret-test-secret-1234', DB: fakeDB(() => undefined) };
   await call(post('/api/auth/reset-request', { email: 'x@example.com' }), env);
-  const inserts = env.DB.log.filter(l => /INSERT INTO rate_limits/.test(l.sql));
-  assert.ok(inserts.length > 0);
-  for (const l of inserts) assert.ok(!String(l.args[0]).includes(IP), `raw IP in key ${l.args[0]}`);
+  // Route caps are counted by auth-kit (auth_hits), mail caps on rate_limits.
+  const keys = [...env.DB.log.filter(l => /INSERT INTO rate_limits/.test(l.sql)).map(l => l.args[0]), ...env.DB.authHits.map(r => r.key)];
+  assert.ok(keys.length > 0);
+  for (const k of keys) assert.ok(!String(k).includes(IP), `raw IP in key ${k}`);
 });
 
 test('failed login writes one hashed auth log line, no raw email or IP', async () => {

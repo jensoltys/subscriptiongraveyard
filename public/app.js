@@ -431,8 +431,8 @@ let carryGuestOnEntry=false;
 async function carryGuestSub(){
   const g=readGuestSub();
   if(!g)return;
-  // Free holds 5. Skip the POST (and its upgrade pop-up) for a full free graveyard.
-  if(subs.length>=5&&!isPro){
+  // Skip the POST (and its pop-up) for a full free graveyard.
+  if(subs.length>=freeBurials&&!isPro){
     clearGuestSub();
     showToast('Your free graveyard is full, so '+g.name+' stayed out');
     return;
@@ -685,7 +685,7 @@ const OB_CHIPS=[
   {k:'other',label:'Something else',cat:'other'},
 ];
 let obPicked=[];
-function obCap(){return isPro?OB_CHIPS.length:Math.max(0,5-subs.length);}
+function obCap(){return isPro?OB_CHIPS.length:Math.max(0,freeBurials-subs.length);}
 function openOnboard(){
   obPicked=[];
   document.getElementById('ob-rows').innerHTML='';
@@ -701,7 +701,7 @@ function renderObChips(){
     return `<button type="button" class="ob-chip" data-action="ob-chip" data-k="${esc(c.k)}" aria-pressed="${on}"${!on&&obPicked.length>=cap?' disabled':''}>${esc(c.label)}</button>`;
   }).join('');
   const hint=document.getElementById('ob-hint');
-  hint.textContent=!isPro&&obPicked.length>=cap?(cap===0?'Your free graveyard already holds 5. Pro removes the cap.':'Free holds 5 tombstones in all. Pro removes the cap.'):'';
+  hint.textContent=!isPro&&obPicked.length>=cap?(cap===0?'Your graveyard is full.':'That fills your graveyard.'):'';
   const btn=document.getElementById('ob-bury-btn');
   btn.disabled=!obPicked.length;
   btn.textContent=obPicked.length>1?'Bury all '+obPicked.length:'Bury it';
@@ -1129,6 +1129,8 @@ async function exportMyData(){try{setSyncStatus('syncing');const data=await api(
 
 // ===== PRO STATUS =====
 let isPro=false;
+// Free plan cap for burials. The server sends it (FREE_BURIALS in src/worker.js).
+let freeBurials=5;
 // Go Pro opens the note that Pro lives on the hosted version.
 document.addEventListener('click',e=>{const b=e.target.closest&&e.target.closest('#unlock-pro-btn');if(b&&!isPro){e.preventDefault();showProRequired();}});
 async function hydrateProStatus(){
@@ -1137,6 +1139,7 @@ async function hydrateProStatus(){
     const proRegion=document.getElementById('pro-badge-region');
     const unlockBtn=document.getElementById('unlock-pro-btn');
     isPro=!!data.is_pro;
+    if(Number.isFinite(data.free_burials))freeBurials=data.free_burials;
     // Feedback button only when FEEDBACK_WEBHOOK_URL is set on the server.
     if(data.feedback_available===true)loadFeedbackWidget();
     if(isPro){

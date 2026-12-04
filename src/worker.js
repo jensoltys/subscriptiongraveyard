@@ -2,12 +2,22 @@
 // Copyright (C) 2026 the Subscription Graveyard authors. See LICENSE.
 // worker.js — Subscription Graveyard API
 // Cloudflare Worker + D1 database
-// Auth: PBKDF2 password hashing + HS256 JWT (30-day sessions)
+// Auth: the shared auth-kit module (PBKDF2 passwords, HS256 JWT session
+// cookie with token_version checked on every read, login lockout, origin check)
 
 import { reportServerError, alertPayloadFor, stripAlertHeader, markNoAlert } from './lib/alert.js';
-import { hitCount, overLimit, dropNewest, ipKey } from './lib/ratelimit.js';
+// rate_limits-table counters: the verify-code budgets and the mail caps only.
+// (Its overLimit is imported as rlOverLimit; plain overLimit is auth-kit's.)
+import { hitCount, overLimit as rlOverLimit, dropNewest } from './lib/ratelimit.js';
+// Sign-in module: src/lib/auth-kit.js.
+import {
+  configureAuth, hashPw, checkPw, DUMMY_HASH, issueSession, readSession, readCookie, clearSessionCookie,
+  tokenVersionBumpStmt, loginTryRefused, loginTryOk, lockedOutResponse, clearLoginTries,
+  confirmTryRefused, confirmTryOk, overLimit, netOverLimit, netKey, accountKey,
+  tooManyResponse, originAllowed, forbiddenResponse,
+} from './lib/auth-kit.js';
 import { WATCHLIST_MAX_PER_USER, PER_USER_PER_RUN, DAILY_SEND_MAX, planFairSends, claimDailySends } from './lib/send-budget.js';
-import { emailLayout, emailPara, emailSmall, emailCode, emailButton, emailBigStat, emailLabel, FONT_BODY } from './lib/email-look.js';
+import { emailLayout, emailPara, emailSmall, emailCode, emailButton, emailBigStat, FONT_BODY } from './lib/email-look.js';
 
 // ── Auth-mail limits ───────────────────────────────
 // Every route that mails a typed address has three limits: per-IP (existing),
@@ -74,19 +84,12 @@ function getCorsHeaders(request) {
   };
 }
 
-// CSRF Origin/Referer check. The session is an HttpOnly cookie, which the
+// CSRF origin check: auth-kit originAllowed(). TRUE = the request may go on,
+// so the one call site reads `if (!originAllowed(request, env)) return
+// forbiddenResponse(cors)`. The session is an HttpOnly cookie, which the
 // browser attaches to every request to this host no matter which site started
 // it, so every state-changing request has to prove it came from one of our own
 // pages: the origin the request was sent to.
-// Returns null if OK, or a 403 Response.
-function checkOrigin(request, cors) {
-  const own = [new URL(request.url).origin];
-  const origin = request.headers.get('Origin') || '';
-  const referer = request.headers.get('Referer') || '';
-  if (origin) return own.includes(origin) ? null : res({ error: 'Forbidden' }, 403, cors);
-  if (referer && own.some(o => referer.startsWith(o + '/'))) return null;
-  return res({ error: 'Forbidden' }, 403, cors);
-}
 
 // State-changing routes that skip the Origin check, each with its reason.
 // A route belongs here only if no browser ever calls it with our cookie.
@@ -96,36 +99,30 @@ const CSRF_EXEMPT = new Set([]);
 
 // ── Session cookie ──────────────────────────────────────────────────────────
 // The login session is an HS256 JWT held in an HttpOnly cookie, so page
-// scripts can never read it. Same 30-day life as the JWT inside it.
+// scripts can never read it. Cookie name, path, life and signing secret are
+// UNCHANGED from before the auth-kit move, so every live session keeps working.
 const SESSION_COOKIE = 'sg_session';
-const SESSION_TTL = 30 * 86400;
-const COOKIE_ATTRS = 'Path=/; HttpOnly; Secure; SameSite=Lax';
+configureAuth({
+  cookieName: SESSION_COOKIE,
+  cookiePath: '/',
+  sessionTtlS: 30 * 86400,
+  secretEnv: 'JWT_SECRET',
+  hashFormat: 'colon-hex',
+  origins: [], // the request's own origin is always allowed
+  csrfExempt: {},
+});
 
-function sessionCookie(jwt, maxAge = SESSION_TTL) {
-  return `${SESSION_COOKIE}=${jwt}; ${COOKIE_ATTRS}; Max-Age=${Math.max(0, Math.floor(maxAge))}`;
-}
-function clearSessionCookie() {
-  return `${SESSION_COOKIE}=; ${COOKIE_ATTRS}; Max-Age=0`;
-}
-function readCookie(request, name) {
-  const header = request.headers.get('Cookie') || '';
-  for (const part of header.split(';')) {
-    const i = part.indexOf('=');
-    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
-  }
-  return null;
-}
-async function mintSession(uid, tokenVersion, env) {
-  return makeJWT({ sub: uid, tv: tokenVersion ?? 0, exp: Math.floor(Date.now() / 1000) + SESSION_TTL }, env.JWT_SECRET);
-}
-// A JSON response that also starts (or replaces) the session cookie.
-function resWithSession(data, jwt, cors) {
+// A JSON response that also starts (or replaces) the session cookie. The kit
+// mints it from the user's CURRENT token_version. extraCookies: e.g. the login
+// device cookie from loginTryOk(). The user row gone in the meantime is a
+// plain 401 (returned, not thrown: the steady() routes would turn a throw into a 500).
+async function resWithSession(request, env, uid, data, cors, extraCookies = []) {
+  const s = await issueSession(env, request, uid);
+  if (!s) return res({ error: 'Unauthorized' }, 401, cors);
   const r = res(data, 200, cors);
-  r.headers.append('Set-Cookie', sessionCookie(jwt));
+  r.headers.append('Set-Cookie', s.cookie);
+  for (const c of extraCookies) if (c) r.headers.append('Set-Cookie', c);
   return r;
-}
-function hasSession(request) {
-  return !!readCookie(request, SESSION_COOKIE);
 }
 
 // SHA-256 hex helper — used to store opaque tokens (reset, email-verify) as
@@ -260,14 +257,13 @@ export default {
       // The session rides in a cookie the browser sends automatically, so
       // this runs on ALL POST/PUT/PATCH/DELETE, not a hand-picked list.
       if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && !CSRF_EXEMPT.has(p)) {
-        const csrf = checkOrigin(request, cors);
-        if (csrf) return csrf;
+        if (!originAllowed(request, env)) return forbiddenResponse(cors);
       }
 
       // ── Unauthenticated routes ──────────────────────────
       // Logout needs no valid session: it always clears the cookie, so a
       // stale or revoked cookie can still be removed.
-      if (p === '/api/auth/logout'        && request.method === 'POST') return logout(cors);
+      if (p === '/api/auth/logout'        && request.method === 'POST') return logout(request, cors);
       if (p === '/api/auth/signup'        && request.method === 'POST') return steady(env, () => signup(request, env, cors));
       if (p === '/api/auth/login'         && request.method === 'POST') return login(request, env, cors);
       if (p === '/api/auth/reset-request' && request.method === 'POST') return steady(env, () => resetRequest(request, env, cors, ctx));
@@ -288,6 +284,9 @@ export default {
       if (p === '/api/pro-status' && request.method === 'GET') {
         return res({
           is_pro: hasProAccess(),
+          // The free plan caps, so the page uses the same numbers as the server.
+          free_burials: FREE_BURIALS,
+          free_last_rites: FREE_LAST_RITES,
           // False when FEEDBACK_WEBHOOK_URL is blank: the page then hides the Feedback button.
           feedback_available: !!env.FEEDBACK_WEBHOOK_URL,
         }, 200, cors);
@@ -559,7 +558,7 @@ async function sendVerificationEmail(userId, email, env) {
 // D1 error issues no code.
 const CODES_ISSUED_PER_DAY = 5;
 async function mayIssueCode(env, userId) {
-  return !(await overLimit(env, `verify-codes-issued:${userId}`, CODES_ISSUED_PER_DAY, 86400));
+  return !(await rlOverLimit(env, `verify-codes-issued:${userId}`, CODES_ISSUED_PER_DAY, 86400));
 }
 
 const BAD_CODE_MSG = "That code is invalid or expired, or the password doesn't match. Already verified? Log in instead.";
@@ -568,7 +567,6 @@ const VERIFY_MISSES_PER_CODE = 5;
 // Every code check against one account per day, from every network, right or
 // wrong password. Past it, checks are refused until the day rolls over.
 const VERIFY_TRIES_PER_DAY = 30;
-const DUMMY_PW_HASH = 'pbkdf2:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000';
 
 // POST /api/auth/verify-code  body: { email, code, password } — finish email
 // verification with the 6-digit code. Rate-limited (codes are low-entropy) and
@@ -588,7 +586,7 @@ async function verifyCode(request, env, cors) {
   // Throttle guesses: 8/min per email + network, 30/min per network, plus the wrong-code budget below.
   // The per-address cap is counted per network, so a stranger hammering this
   // route with someone else's address can't use up the owner's tries.
-  const emailLimited = await rateLimit(request, env, 'verify-code', 8, 60, `verify-code:${cleanEmail}|${await netKey(env, request)}`, cors);
+  const emailLimited = await rateLimit(request, env, 'verify-code', 8, 60, `verify-code:${await accountKey(env, cleanEmail)}|${await netKey(env, request)}`, cors);
   if (emailLimited) return emailLimited;
   const ipLimited = await rateLimit(request, env, 'verify-code-ip', 30, 60, null, cors);
   if (ipLimited) return ipLimited;
@@ -600,7 +598,7 @@ async function verifyCode(request, env, cors) {
   const user = await env.DB.prepare('SELECT id, email, email_verified, newsletter_consent, token_version, password_hash FROM users WHERE email = ?').bind(cleanEmail).first();
   // Every answer from here does one PBKDF2 run, so how long it takes never
   // says whether the address has a pending account.
-  const dummyCheck = () => checkPw(password, DUMMY_PW_HASH).catch(() => false);
+  const dummyCheck = () => checkPw(password, DUMMY_HASH);
   if (!user) { await dummyCheck(); return badCode(); }
   // Already verified → DON'T issue a session. Minting a token here just because
   // the email is verified would be a password-free login bypass. A session is
@@ -625,7 +623,7 @@ async function verifyCode(request, env, cors) {
   const tryKey = `verify-try:${user.id}`;
   const budgets = [...netKeys, [tryKey, VERIFY_TRIES_PER_DAY, 86400]];
   for (let k = 0; k < budgets.length; k++) {
-    if (await overLimit(env, budgets[k][0], budgets[k][1], budgets[k][2])) {
+    if (await rlOverLimit(env, budgets[k][0], budgets[k][1], budgets[k][2])) {
       for (let j = 0; j < k; j++) await dropNewest(env, budgets[j][0]);
       await dummyCheck();
       return badCode();
@@ -640,7 +638,7 @@ async function verifyCode(request, env, cors) {
   // counted hit (the burn count for a right password, a twin key that burns
   // nothing for a wrong one), one code lookup. A wrong code and a wrong
   // password get the same answer, so the answer never says the code was right.
-  const pwOk = !!user.password_hash && await checkPw(password, user.password_hash).catch(() => false);
+  const pwOk = !!user.password_hash && await checkPw(password, user.password_hash);
   let missN;
   try { missN = await hitCount(env, pwOk ? codeKey : `verify-miss-nopw:${user.id}`, 86400); }
   catch (e) { console.error('verify-code burn count failed (refusing):', (e && e.message) || e); return badCode(); }
@@ -678,8 +676,7 @@ async function verifyCode(request, env, cors) {
     env.DB.prepare('UPDATE email_verification_tokens SET used=1 WHERE user_id=? AND used=0').bind(user.id),
   ]);
   if (!out?.[0]?.meta?.changes || !out?.[1]?.meta?.changes) return badCode();
-  const token = await mintSession(user.id, user.token_version ?? 0, env);
-  return resWithSession({ user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, token, cors);
+  return resWithSession(request, env, user.id, { user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, cors);
 }
 
 // GET /api/auth/verify-email: the old magic-link route. Links stopped going out
@@ -692,66 +689,19 @@ async function verifyEmail(url, env) {
   return new Response(`<!DOCTYPE html><html><head><title>Link expired</title><meta name="viewport" content="width=device-width,initial-scale=1"/><style>body{font-family:-apple-system,sans-serif;background:#1C1719;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;padding:20px}a{color:#6EDBA8}h1{color:#FF6B57}</style></head><body><div><h1>This link has expired</h1><p>Log in with your email and password and we'll send you a fresh 6-digit code.</p><p><a href="${base}">Go to Subscription Graveyard</a></p></div></body></html>`, { headers: { 'Content-Type': 'text/html;charset=utf-8', 'Cache-Control': 'no-store' } });
 }
 
-// hitCount / overLimit / dropNewest live in ./lib/ratelimit.js.
-
-// A caller's network as stored in rate-limit keys: a peppered hash, never the
-// raw address. IPv6 is cut to its /64 first (see ipKey).
-async function netKey(env, request) {
-  return peppered(env, 'ip', ipKey(request));
-}
-
-// Wrong-password lockout, keyed by account AND network: someone guessing at an
-// address locks out their own network only, so the real owner (on another
-// network) still gets in with the right password. Each try is recorded BEFORE
-// the password check, and a right password takes its own try back.
-const LOGIN_TRIES = 5;          // tries per account + network per window
-const LOGIN_WINDOW = 900;       // 15 min
-// Wrong-password tries against ONE account from every network added together.
-// A hard stop well above one network's 5, so a single guesser can't trip it,
-// and guessing spread across many networks stays slow. A password reset
-// clears it (clearPasswordTries), so the owner always has a way back in.
-const LOGIN_ALL_TRIES = 50;
-const LOGIN_ALL_WINDOW = 1800;  // 30 min
-const lockKeyFor = async (env, emailLower, request) => `failed-login:${emailLower}|${await netKey(env, request)}`;
-const allLockKey = (emailLower) => `failed-login-all:${emailLower}`;
-const lockedOut = (cors) => res({ error: 'Too many failed attempts. Try again later, or use Forgot password to get back in now.' }, 429, { ...cors, 'Retry-After': String(LOGIN_WINDOW) });
-// True when this try is over a lockout cap: the per-account + network one or
-// the account-wide one. Call BEFORE checking the password. Used by login only
-// (signed-in routes use signedInTryRefused). Fails closed on
-// a D1 error (overLimit's default).
-async function passwordTryRefused(env, emailLower, request) {
-  const netK = await lockKeyFor(env, emailLower, request);
-  if (await overLimit(env, netK, LOGIN_TRIES, LOGIN_WINDOW)) return true;
-  if (await overLimit(env, allLockKey(emailLower), LOGIN_ALL_TRIES, LOGIN_ALL_WINDOW)) {
-    await dropNewest(env, netK);
-    return true;
-  }
-  return false;
-}
-// A right password hands its try back to both counts.
-async function passwordTryOk(env, emailLower, request) {
-  await dropNewest(env, await lockKeyFor(env, emailLower, request));
-  await dropNewest(env, allLockKey(emailLower));
-}
-// Signed-in change-password and delete-account already need a valid session,
-// so they skip the account-wide login count (a stranger filling it must not
-// stop the owner from changing a password). They get their own cap instead:
-// 5 wrong current passwords per user + network per 15 minutes, fail closed.
-const signedInKeyFor = async (env, uid, request) => `pw-confirm:${uid}|${await netKey(env, request)}`;
-async function signedInTryRefused(env, uid, request) {
-  return overLimit(env, await signedInKeyFor(env, uid, request), LOGIN_TRIES, LOGIN_WINDOW);
-}
-async function signedInTryOk(env, uid, request) {
-  await dropNewest(env, await signedInKeyFor(env, uid, request));
-}
-// Every wrong-password count for one account, from every network.
-async function clearPasswordTries(env, emailLower) {
-  try {
-    const prefix = 'failed-login:' + emailLower + '|';
-    await env.DB.prepare('DELETE FROM rate_limits WHERE substr(key, 1, ?) = ? OR key = ?')
-      .bind(prefix.length, prefix, 'failed-login-all:' + emailLower).run();
-  } catch (e) { console.error('lock clear failed:', (e && e.message) || e); }
-}
+// hitCount / overLimit / dropNewest (the rate_limits table, used by the
+// verify-code budgets and the mail caps) live in ./lib/ratelimit.js. netKey
+// (the caller's network as a peppered hash, IPv6 cut to its /64) comes from
+// auth-kit.
+//
+// Login lockout and the signed-in password confirm cap (change password,
+// delete account) are auth-kit's loginTryRefused / confirmTryRefused, counted
+// in its own auth_hits table. Login: 5 wrong per account + network / 15 min
+// and 50 per account across all networks / 30 min, plus a signed device
+// cookie (sg_session_dev) so a browser that signed in to the account before
+// is counted on its own and a stranger filling the account-wide count can't
+// lock the owner out. Confirm: 5 per user + network / 15 min and 15 per user
+// across all networks / 30 min. All record-then-count, fail closed.
 
 // Called only when an email is about to go to a real account, so junk requests
 // for an unknown address never touch anyone's budget. Charges the per-address
@@ -763,11 +713,11 @@ async function mayMail(env, kind, emailLower, max, request) {
   // day, so a single sender naming many addresses can't spend the app's whole
   // daily ceiling and leave real signups and resets with no mail.
   const netDay = `${kind}-mail-net:${await netKey(env, request)}`;
-  if (await overLimit(env, netDay, MAIL_PER_NETWORK_DAY, 86400, { failOpen: true })) {
+  if (await rlOverLimit(env, netDay, MAIL_PER_NETWORK_DAY, 86400, { failOpen: true })) {
     console.log(JSON.stringify({ evt: 'mail_skipped', kind, reason: 'per_network_day' }));
     return false;
   }
-  if (await overLimit(env, `${kind}-email:${emailLower}`, MAIL_PER_ADDRESS, MAIL_PER_ADDRESS_WINDOW, { failOpen: true })) {
+  if (await rlOverLimit(env, `${kind}-email:${emailLower}`, MAIL_PER_ADDRESS, MAIL_PER_ADDRESS_WINDOW, { failOpen: true })) {
     await dropNewest(env, netDay);
     console.log(JSON.stringify({ evt: 'mail_skipped', kind, reason: 'per_address_cap' }));
     return false;
@@ -801,106 +751,37 @@ async function withinMailCeiling(env, kind, max) {
   }
 }
 
-// One cap, keyed by `customKey` or by `prefix` + the caller's network (hashed,
-// IPv6 cut to its /64). Returns null when the request may go on, or the 429.
+// One cap, keyed by `customKey` or by `prefix` + the caller's network. Returns
+// null when the request may go on, or the 429. Same signature and numbers as
+// before the auth-kit move, but counted by the kit (table auth_hits): the hit
+// is recorded THEN counted in one D1 batch, and a D1 error refuses (fails
+// closed). Per-network keys use the kit's peppered network hash.
 async function rateLimit(request, env, prefix, maxAttempts, windowSecs, customKey, cors = {}) {
-  const key = customKey || `${prefix}:ip:${await netKey(env, request)}`;
-  const now = Math.floor(Date.now() / 1000);
-  await env.DB.prepare('DELETE FROM rate_limits WHERE expires_at < ?').bind(now).run();
-  // A refused hit is taken back out, so hammering a capped route can't keep it capped forever.
-  if (await overLimit(env, key, maxAttempts, windowSecs)) {
-    return res({ error: 'Too many attempts. Please try again later.' }, 429, cors);
-  }
-  return null;
-}
-
-// ── Crypto: PBKDF2 password hashing ─────────────────────────────────────────
-
-async function hashPw(pw) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const saltHex = [...salt].map(b => b.toString(16).padStart(2, '0')).join('');
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, key, 256);
-  const hashHex = [...new Uint8Array(bits)].map(b => b.toString(16).padStart(2, '0')).join('');
-  return `pbkdf2:${saltHex}:${hashHex}`;
-}
-
-async function checkPw(pw, stored) {
-  const [, saltHex, hashHex] = stored.split(':');
-  const salt = new Uint8Array(saltHex.match(/.{2}/g).map(h => parseInt(h, 16)));
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, key, 256);
-  return [...new Uint8Array(bits)].map(b => b.toString(16).padStart(2, '0')).join('') === hashHex;
-}
-
-// ── Crypto: HS256 JWT ────────────────────────────────────────────────────────
-
-function b64(str) { return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, ''); }
-function unb64(str) { const p = str.replace(/-/g, '+').replace(/_/g, '/'); return atob(p + '='.repeat((4 - p.length % 4) % 4)); }
-
-function requireSecret(secret) {
-  // Refuse to sign or check logins without a real secret. A missing one would turn
-  // into the word 'undefined', and anyone could forge a session.
-  if (typeof secret !== 'string' || secret.length < 32) throw new Error('JWT_SECRET must be set to a random string of 32+ characters.');
-}
-
-async function makeJWT(payload, secret) {
-  requireSecret(secret);
-  const h = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-  const p = b64(JSON.stringify(payload));
-  const data = `${h}.${p}`;
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data));
-  return `${data}.${b64(String.fromCharCode(...new Uint8Array(sig)))}`;
-}
-
-// A malformed token (bad base64 or JSON) is just an invalid token. It must get a
-// 401, not a 500: every 500 fires the optional alert webhook.
-async function verifyJWT(token, secret) {
-  try { return await verifyJWTStrict(token, secret); } catch { return null; }
-}
-
-async function verifyJWTStrict(token, secret) {
-  requireSecret(secret);
-  const parts = String(token || '').split('.');
-  if (parts.length !== 3) return null;
-  const [h, p, s] = parts;
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-  const valid = await crypto.subtle.verify('HMAC', key,
-    Uint8Array.from(unb64(s), c => c.charCodeAt(0)),
-    new TextEncoder().encode(`${h}.${p}`)
-  );
-  if (!valid) return null;
-  const payload = JSON.parse(unb64(p));
-  // A missing exp compared as undefined < n is false, which would make such a
-  // token immortal. Every token this worker mints has one; require it.
-  if (typeof payload.exp !== 'number' || payload.exp < Date.now() / 1000) return null;
-  return payload;
+  const refused = customKey
+    ? await overLimit(env, customKey, maxAttempts, windowSecs)
+    : await netOverLimit(env, request, prefix, maxAttempts, windowSecs);
+  return refused ? tooManyResponse(windowSecs, cors) : null;
 }
 
 // ── Auth middleware ──────────────────────────────────────────────────────────
-
+// Password hashing (never throws on a malformed stored hash), the HS256
+// session JWT and its token_version check (on EVERY read, a token with no
+// numeric tv is refused) all live in auth-kit. This keeps the app's own 401.
 async function requireAuth(request, env, cors = {}) {
   // Session cookie only. The old localStorage `Authorization: Bearer` path
   // is gone, so a Bearer header alone is a 401.
-  const cookieJwt = readCookie(request, SESSION_COOKIE);
-  if (!cookieJwt) throw res({ error: 'Unauthorized' }, 401, cors);
-  const payload = await verifyJWT(cookieJwt, env.JWT_SECRET);
-  if (!payload || typeof payload.sub !== 'string') throw res({ error: 'Invalid or expired token' }, 401, cors);
-  // Verify token version matches (invalidates old tokens after password change)
-  if (payload.tv !== undefined) {
-    const user = await env.DB.prepare('SELECT token_version FROM users WHERE id=?').bind(payload.sub).first();
-    if (!user || (user.token_version ?? 0) !== payload.tv) throw res({ error: 'Token revoked' }, 401, cors);
-  }
-  return payload.sub;
+  if (!readCookie(request, SESSION_COOKIE)) throw res({ error: 'Unauthorized' }, 401, cors);
+  const s = await readSession(request, env);
+  if (!s || typeof s.uid !== 'string') throw res({ error: 'Invalid or expired token' }, 401, cors);
+  return s.uid;
 }
 
 // POST /api/auth/logout: clears the cookie. Subscription Graveyard keeps no
 // server-side session list, so there is nothing else to revoke here; a
 // password change or reset still ends every session via token_version.
-function logout(cors) {
+function logout(request, cors) {
   const r = res({ ok: true }, 200, cors);
-  r.headers.append('Set-Cookie', clearSessionCookie());
+  r.headers.append('Set-Cookie', clearSessionCookie(request));
   return r;
 }
 
@@ -967,7 +848,7 @@ async function resendVerification(request, env, cors) {
   if (!email) return res({ ok: true }, 200, cors);
   const emailLower = String(email).trim().toLowerCase();
   if (!isValidEmail(emailLower)) return res({ ok: true }, 200, cors);
-  const emailLimited = await rateLimit(request, env, 'verify-resend', 1, 60, `verify-resend:${emailLower}`, cors);
+  const emailLimited = await rateLimit(request, env, 'verify-resend', 1, 60, `verify-resend:${await accountKey(env, emailLower)}`, cors);
   if (emailLimited) return emailLimited;
   const ipLimited = await rateLimit(request, env, 'verify-resend-ip', 10, 60, null, cors);
   if (ipLimited) return ipLimited;
@@ -999,7 +880,6 @@ async function notifySignup(env, appName, email, appNewsletterConsent) {
       app_name: appName,
       email: (email || '').toLowerCase(),
       app_newsletter_consent: !!appNewsletterConsent,
-      ss_newsletter_consent: false,
       timestamp: new Date().toISOString(),
     }),
   }).catch(() => {});
@@ -1014,14 +894,13 @@ async function login(request, env, cors) {
   if (!isValidEmail(emailLower) || !isValidPassword(password)) {
     return res({ error: 'Invalid email or password' }, 401, cors);
   }
-  const DUMMY_HASH = 'pbkdf2:00000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000';
-  // Wrong-password lockout (see passwordTryRefused): per account + network,
-  // plus a higher cap across all networks. The try is recorded before the
-  // password check, so parallel guesses can't race past it. It is keyed by the
-  // address typed, whether or not an account exists, so it reveals nothing.
-  if (await passwordTryRefused(env, emailLower, request)) {
-    await secLog(env, request, 'login_fail', { email: emailLower });
-    return lockedOut(cors);
+  // auth-kit lockout, counted BEFORE the password check for every try (known
+  // account or not), keyed by a peppered hash of the typed address so it
+  // reveals nothing. A browser holding this account's sg_session_dev cookie is
+  // counted on its own, so a stranger can't lock the owner out. Fails closed.
+  if (await loginTryRefused(env, emailLower, request)) {
+    await secLog(env, request, 'login_locked', { email: emailLower });
+    return lockedOutResponse(cors);
   }
   // Explicit column list, not SELECT *: the login path is the last place a
   // future sensitive column should be able to ride along by accident. These
@@ -1030,21 +909,21 @@ async function login(request, env, cors) {
     'SELECT id, email, password_hash, email_verified, token_version, newsletter_consent FROM users WHERE email = ?'
   ).bind(emailLower).first();
   // Constant-time compare: always run PBKDF2 even if user not found, so attacker can't time-enumerate emails
-  const storedHash = user?.password_hash || DUMMY_HASH;
-  const pwValid = await checkPw(password, storedHash);
+  const stored = user?.password_hash || DUMMY_HASH;
+  const pwValid = await checkPw(password, stored);
   if (!user || !pwValid) {
     await secLog(env, request, 'login_fail', { email: emailLower });
     return res({ error: 'Invalid email or password' }, 401, cors);
   }
   // A correct password gives back only its own reserved try. Wrong tries keep
   // counting, so the owner logging in never resets someone else's guessing budget.
-  await passwordTryOk(env, emailLower, request);
+  // It also marks this browser as a known device for this account.
+  const deviceCookie = await loginTryOk(env, emailLower, request, user);
   if (!user.email_verified) {
     return res({ error: 'Please verify your email before logging in.', code: 'email_not_verified', email: user.email }, 403, cors);
   }
-  const token = await mintSession(user.id, user.token_version, env);
   await secLog(env, request, 'login_ok', { uid: user.id });
-  return resWithSession({ user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, token, cors);
+  return resWithSession(request, env, user.id, { user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, cors, [deviceCookie]);
 }
 
 async function resetRequest(request, env, cors, ctx) {
@@ -1122,16 +1001,17 @@ async function resetConfirm(request, env, cors) {
   if (!claim?.meta?.changes) return res({ error: 'Invalid or expired reset link' }, 400, cors);
   await env.DB.batch([
     // Opening the emailed link proved the inbox, so the account is verified too.
-    env.DB.prepare('UPDATE users SET password_hash=?, has_password=1, token_version=COALESCE(token_version,0)+1, email_verified=1, verified_at=COALESCE(verified_at, ?) WHERE id=?').bind(hash, new Date().toISOString(), rt.user_id),
+    env.DB.prepare('UPDATE users SET password_hash=?, has_password=1, email_verified=1, verified_at=COALESCE(verified_at, ?) WHERE id=?').bind(hash, new Date().toISOString(), rt.user_id),
+    // Ends every old session and every login device cookie.
+    tokenVersionBumpStmt(env, rt.user_id),
     env.DB.prepare('UPDATE reset_tokens SET used=1 WHERE user_id=?').bind(rt.user_id),
   ]);
-  const user = await env.DB.prepare('SELECT id,email,newsletter_consent,token_version FROM users WHERE id=?').bind(rt.user_id).first();
+  const user = await env.DB.prepare('SELECT id,email,newsletter_consent FROM users WHERE id=?').bind(rt.user_id).first();
   if (!user) return res({ error: 'Invalid or expired reset link' }, 400, cors);
   // The owner proved the inbox, so earlier wrong-password counts are cleared.
-  await clearPasswordTries(env, String(user.email).toLowerCase());
+  await clearLoginTries(env, user.email);
   await secLog(env, request, 'password_reset', { uid: rt.user_id });
-  const jwt = await mintSession(user.id, user.token_version, env);
-  return resWithSession({ user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, jwt, cors);
+  return resWithSession(request, env, user.id, { user: { id: user.id, email: user.email, newsletter_consent: user.newsletter_consent === 1 } }, cors);
 }
 
 // ── Profile routes ──────────────────────────────────────────────────────────
@@ -1194,22 +1074,22 @@ async function changePassword(uid, request, env, cors) {
   const user = await env.DB.prepare('SELECT email, password_hash FROM users WHERE id=?').bind(uid).first();
   if (!user) return res({ error: 'Current password is incorrect' }, 401, cors);
   // Its own per-user + network cap, so a stolen session can't be used to guess the password.
-  if (await signedInTryRefused(env, uid, request)) return lockedOut(cors);
-  if (!user.password_hash || !(await checkPw(current_password, user.password_hash).catch(() => false))) {
+  if (await confirmTryRefused(env, uid, request)) return tooManyResponse(900, cors);
+  if (!user.password_hash || !(await checkPw(current_password, user.password_hash))) {
     return res({ error: 'Current password is incorrect' }, 401, cors);
   }
-  await signedInTryOk(env, uid, request);
+  await confirmTryOk(env, uid, request);
   // A password change also kills any reset link still sitting in an inbox.
+  const newHash = await hashPw(password);
   await env.DB.batch([
-    env.DB.prepare('UPDATE users SET password_hash=?, has_password=1, token_version=COALESCE(token_version,0)+1 WHERE id=?').bind(await hashPw(password), uid),
+    env.DB.prepare('UPDATE users SET password_hash=?, has_password=1 WHERE id=?').bind(newHash, uid),
+    tokenVersionBumpStmt(env, uid),
     env.DB.prepare('UPDATE reset_tokens SET used=1 WHERE user_id=?').bind(uid),
   ]);
   await secLog(env, request, 'password_change', { uid });
   // The bump revokes every old session, including this one. Hand back a fresh
-  // token so the person who just changed their password stays logged in.
-  const fresh = await env.DB.prepare('SELECT token_version FROM users WHERE id=?').bind(uid).first();
-  const token = await mintSession(uid, fresh?.token_version, env);
-  return resWithSession({ success: true }, token, cors);
+  // token (minted from the new token_version) so this person stays logged in.
+  return resWithSession(request, env, uid, { success: true }, cors);
 }
 
 // Account delete needs a fresh proof, so a stolen JWT alone can't wipe data.
@@ -1224,10 +1104,10 @@ async function deleteAccount(uid, request, env, cors) {
     return res({ error: 'Current password required to delete account' }, 400, cors);
   }
   // Its own per-user + network cap, so a stolen session can't be used to guess the password.
-  if (await signedInTryRefused(env, uid, request)) return lockedOut(cors);
-  const ok = !!user.password_hash && await checkPw(current_password, user.password_hash).catch(() => false);
+  if (await confirmTryRefused(env, uid, request)) return tooManyResponse(900, cors);
+  const ok = !!user.password_hash && await checkPw(current_password, user.password_hash);
   if (!ok) return res({ error: 'Current password is incorrect' }, 401, cors);
-  await signedInTryOk(env, uid, request);
+  await confirmTryOk(env, uid, request);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM renewal_watchlist WHERE user_id=?').bind(uid),
     env.DB.prepare('DELETE FROM death_row WHERE user_id=?').bind(uid),
@@ -1236,14 +1116,12 @@ async function deleteAccount(uid, request, env, cors) {
     env.DB.prepare('DELETE FROM email_verification_tokens WHERE user_id=?').bind(uid),
     env.DB.prepare('DELETE FROM users WHERE id=?').bind(uid),
   ]);
-  await clearPasswordTries(env, String(user.email).toLowerCase());
-  try {
-    const pre = `pw-confirm:${uid}|`;
-    await env.DB.prepare('DELETE FROM rate_limits WHERE substr(key, 1, ?) = ?').bind(pre.length, pre).run();
-  } catch (e) { console.error('pw-confirm clear failed:', (e && e.message) || e); }
+  // The address is free again: its wrong-password counts go too. (The kit's
+  // pw-confirm counts for this uid age out of auth_hits within a day.)
+  await clearLoginTries(env, user.email);
   await secLog(env, request, 'account_delete', { uid });
   const out = res({ success: true }, 200, cors);
-  out.headers.append('Set-Cookie', clearSessionCookie());
+  out.headers.append('Set-Cookie', clearSessionCookie(request));
   return out;
 }
 
@@ -1275,8 +1153,7 @@ async function getSubs(uid, env, cors) {
 }
 
 // Per-account ceilings, Pro included, so one account can't fill the database.
-// Free accounts stop at FREE_LIMIT in each list (the upgrade answer).
-const FREE_LIMIT = 5;
+// Free accounts stop at FREE_BURIALS / FREE_LAST_RITES (top of this file).
 const MAX_BURIALS = 2000;
 const MAX_DEATH_ROW = 500;
 const burialsFull = (cors) => res({ error: `Your graveyard holds up to ${MAX_BURIALS.toLocaleString('en-US')} subscriptions. Delete an old one to bury another.` }, 400, cors);
@@ -1323,7 +1200,7 @@ async function addSub(uid, request, env, cors) {
   const added = await env.DB.prepare(
     `INSERT INTO subscriptions (id,user_id,name,monthly_cost,category,cancelled_date,started_date,cancel_reason,created_at)
      SELECT ?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM subscriptions WHERE user_id=?) < ?`
-  ).bind(id, uid, name, monthly_cost, category, cancelled_date, started_date || null, cancel_reason || null, now, uid, isPro ? MAX_BURIALS : FREE_LIMIT).run();
+  ).bind(id, uid, name, monthly_cost, category, cancelled_date, started_date || null, cancel_reason || null, now, uid, isPro ? MAX_BURIALS : FREE_BURIALS).run();
   if ((added?.meta?.changes ?? 0) !== 1) return isPro ? burialsFull(cors) : proRequired('unlimited-burials', cors);
   return res({ id, name, monthly_cost, category, cancelled_date, started_date, cancel_reason, created_at: now }, 200, cors);
 }
@@ -1395,7 +1272,7 @@ async function addDeathRow(uid, request, env, cors) {
   const added = await env.DB.prepare(
     `INSERT INTO death_row (id,user_id,name,monthly_cost,category,notes,created_at)
      SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM death_row WHERE user_id=?) < ?`
-  ).bind(id, uid, name, monthly_cost, category, notes || null, now, uid, isPro ? MAX_DEATH_ROW : FREE_LIMIT).run();
+  ).bind(id, uid, name, monthly_cost, category, notes || null, now, uid, isPro ? MAX_DEATH_ROW : FREE_LAST_RITES).run();
   if ((added?.meta?.changes ?? 0) !== 1) {
     return isPro
       ? res({ error: `Death Row holds up to ${MAX_DEATH_ROW} subscriptions. Execute or pardon one to add another.` }, 400, cors)
@@ -1442,7 +1319,7 @@ async function executeDeathRow(uid, drId, request, env, cors) {
     env.DB.prepare(
       `INSERT INTO subscriptions (id,user_id,name,monthly_cost,category,cancelled_date,cancel_reason,created_at)
        SELECT ?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM subscriptions WHERE user_id=?) < ?`
-    ).bind(id, uid, item.name, item.monthly_cost, item.category, cancelled_date || now.slice(0, 10), cancel_reason || item.notes || null, now, uid, isPro ? MAX_BURIALS : FREE_LIMIT),
+    ).bind(id, uid, item.name, item.monthly_cost, item.category, cancelled_date || now.slice(0, 10), cancel_reason || item.notes || null, now, uid, isPro ? MAX_BURIALS : FREE_BURIALS),
     env.DB.prepare('DELETE FROM death_row WHERE id=? AND user_id=? AND EXISTS (SELECT 1 FROM subscriptions WHERE id=? AND user_id=?)').bind(drId, uid, id, uid),
   ]);
   if ((added?.meta?.changes ?? 0) !== 1) return isPro ? burialsFull(cors) : proRequired('unlimited-burials', cors);

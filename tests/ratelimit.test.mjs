@@ -9,11 +9,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.js';
+import { withAuthHits } from './_auth-hits.mjs';
 
 const ORIGIN = 'https://subscriptiongraveyard.app';
 const tick = () => new Promise(r => setImmediate(r));
 
-function burstDB(state) {
+// auth-kit counters (table auth_hits) need their own little store in a fake D1.
+const burstDB = (...a) => withAuthHits(burstDBRaw(...a));
+function burstDBRaw(state) {
   state.rl ||= [];
   function exec(sql, a) {
     if (/^DELETE FROM rate_limits WHERE expires_at/.test(sql)) { state.rl = state.rl.filter(r => r.exp >= a[0]); return { changes: 0 }; }
@@ -29,7 +32,7 @@ function burstDB(state) {
       let n = 0; for (const t of state.tokens) if (t.user_id === a[0] && !t.used) { t.used = 1; n++; } return { changes: n };
     }
     if (/^SELECT \* FROM reset_tokens/.test(sql)) return state.tokens.find(t => t.token === a[0] && !t.used) || null;
-    if (/FROM users WHERE id=/.test(sql)) return state.user || null;
+    if (/FROM users WHERE id\s*=/.test(sql)) return state.user || null;
     if (/FROM users WHERE email/.test(sql)) return state.user && state.user.email === a[0] ? state.user : null;
     if (/^SELECT token FROM email_verification_tokens/.test(sql)) return !state.burned && state.codeHash && a.includes(state.codeHash) ? { token: state.codeHash } : null;
     if (/^UPDATE email_verification_tokens SET used=1 WHERE user_id/.test(sql)) { state.burned = true; return { changes: 1 }; }
